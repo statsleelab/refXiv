@@ -1,0 +1,10 @@
+{
+  "name": "@refxiv/mcp-server",
+  "version": "1.0.0",
+  "description": "Official Model Context Protocol (MCP) server for RefXiv read & write preprint verification workflows.",
+  "type": "module",
+  "bin": {
+    "refxiv-mcp": "./src/index.mjs"
+  },
+  "license": "Apache-2.0"
+}

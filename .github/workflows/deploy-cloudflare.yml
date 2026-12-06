@@ -1,0 +1,20 @@
+name: Deploy RefXiv to Cloudflare / Vercel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Build & Verify
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build

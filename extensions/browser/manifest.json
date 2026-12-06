@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "RefXiv Preprint Verification Overlay",
+  "version": "1.0.0",
+  "description": "Displays live RefXiv calibrated scores, verification coverage %, and phantom citation alerts directly on arXiv, bioRxiv, and medRxiv pages.",
+  "permissions": [],
+  "host_permissions": [
+    "https://refxiv.org/*",
+    "http://localhost:3000/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://arxiv.org/abs/*",
+        "https://www.biorxiv.org/content/*",
+        "https://www.medrxiv.org/content/*"
+      ],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}

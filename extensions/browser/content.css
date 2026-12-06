@@ -1,0 +1,49 @@
+#refxiv-overlay-bar {
+  position: sticky;
+  top: 0;
+  z-index: 99999;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 18px;
+  background: #faf9f6;
+  color: #14161a;
+  border-bottom: 1px solid #d5d0c4;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13px;
+}
+
+#refxiv-overlay-bar .refxiv-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#refxiv-overlay-bar .refxiv-pill {
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-family: ui-monospace, monospace;
+  font-size: 11.5px;
+  background: #f3f1eb;
+  border: 1px solid #e4e1d8;
+}
+
+#refxiv-overlay-bar .refxiv-pill.ok {
+  background: #eaf6ee;
+  color: #166534;
+  border-color: #bfe0ca;
+}
+
+#refxiv-overlay-bar .refxiv-pill.flag {
+  background: #fdecec;
+  color: #9b1c1c;
+  border-color: #f3c1c1;
+}
+
+#refxiv-overlay-bar a {
+  color: #1b3b6f;
+  font-weight: 600;
+  text-decoration: none;
+}

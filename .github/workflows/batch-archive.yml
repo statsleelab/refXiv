@@ -1,0 +1,37 @@
+name: Batched GitHub Archive Mirror
+
+on:
+  schedule:
+    - cron: "15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  batch-archive:
+    runs-on: ubuntu-latest
+    if: vars.REFXIV_SITE_URL != ''
+    steps:
+      - uses: actions/checkout@v4
+      - name: Export pending verified reviews from RefXiv
+        env:
+          REFXIV_SITE_URL: ${{ vars.REFXIV_SITE_URL }}
+        run: |
+          curl -sf "${REFXIV_SITE_URL}/api/v1/archive/export" -o /tmp/pending.json
+          COUNT=$(jq -r '.pendingForNextBatch // 0' /tmp/pending.json)
+          echo "Pending reviews for archive batch: $COUNT"
+          if [ "$COUNT" -gt 0 ]; then
+            curl -sf -X POST "${REFXIV_SITE_URL}/api/v1/archive/export" -o /tmp/batch_receipt.json
+            mkdir -p archive-ledger
+            cp /tmp/batch_receipt.json "archive-ledger/batch-$(date -u +%Y%m%dT%H%M%SZ).json"
+          fi
+      - name: Commit archive batch receipt
+        run: |
+          if [ -n "$(git status --porcelain archive-ledger 2>/dev/null)" ]; then
+            git config user.name "refxiv-archive-bot"
+            git config user.email "archive-bot@refxiv.org"
+            git add archive-ledger
+            git commit -m "archive: record hourly RefXiv Merkle batch"
+            git push
+          fi

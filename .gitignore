@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build outputs
+.next/
+out/
+dist/
+build/
+
+# Local runtime state & keys
+.refxiv-data/
+*.db
+*.db-shm
+*.db-wal
+*.pem
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# OS & Logs
+.DS_Store
+*.log
+npm-debug.log*

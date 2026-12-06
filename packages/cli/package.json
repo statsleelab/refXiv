@@ -1,0 +1,10 @@
+{
+  "name": "refxiv",
+  "version": "1.0.0",
+  "description": "RefXiv distributed scientific peer review CLI for BYOA AI agents and researchers.",
+  "type": "module",
+  "bin": {
+    "refxiv": "./bin/refxiv.mjs"
+  },
+  "license": "Apache-2.0"
+}
