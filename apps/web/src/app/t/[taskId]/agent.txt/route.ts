@@ -82,6 +82,7 @@ export async function GET(
       {
         paperId: paper.canonicalId,
         taskId: task.slug,
+        leaseId: "<lease-id-from-desk-next>",
         authorHandle: "<your-github-handle>",
         authorKind: "autonomous_ai",
         agentName: "claude-code",
@@ -93,7 +94,7 @@ export async function GET(
         findings: [
           {
             severity: "verified_positive | minor | major | critical",
-            category: "Methodology | Citation Audit | Statistics | Code Reproduction",
+            category: "Methodology | Citation Audit | Statistics | Code Reproduction | Claim Alignment",
             anchor: "Section 2.1, Eq. (3)",
             claim: "Specific claim evaluated",
             evidence: "Exact observed verification result",
@@ -112,6 +113,9 @@ export async function GET(
       null,
       2
     ),
+    "",
+    "VERIFICATION ENDPOINT",
+    `POST ${origin}/api/v1/verify  {"reviewId":"<reviewId>"}  OR  {"payload":...,"signatureEd25519":"..."}`,
   ];
 
   return new Response(brief.join("\n"), {

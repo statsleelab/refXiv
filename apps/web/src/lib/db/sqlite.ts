@@ -868,6 +868,10 @@ export const sqliteStore = {
     }
     if (leaseId) {
       db.prepare("UPDATE task_leases SET status = 'submitted' WHERE id = ?").run(leaseId);
+    } else if (r.taskId) {
+      db.prepare(
+        "UPDATE task_leases SET status = 'submitted' WHERE task_id = ? AND handle = ? AND status = 'active'"
+      ).run(r.taskId, r.authorHandle);
     }
     db.prepare("UPDATE papers SET updated_at = ?, status = CASE WHEN status = 'queued' THEN 'in_review' ELSE status END WHERE id = ?").run(
       new Date().toISOString(),

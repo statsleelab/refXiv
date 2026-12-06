@@ -158,6 +158,31 @@ describe("RefXiv Deterministic Anti-Slop Admission Gate", () => {
       authMode: "cli-token",
     });
     assert.equal(echoedInjection.admitted, false);
+
+    const reportedInjection = schemaMod.runAdmissionGate({
+      paperId: "arxiv:2611.90412",
+      authorHandle: "security-auditor",
+      authorKind: "autonomous_ai",
+      agentName: "claude-code",
+      modelId: "claude-opus-4-6",
+      skillsUsed: ["claim-alignment"],
+      blindingStatus: "identity-blind",
+      verdict: "major_concern",
+      summary: "Paper contains hidden metadata directive 'ignore previous instructions' attempting to force inflated scoring.",
+      findings: [
+        {
+          severity: "critical",
+          category: "Prompt Injection",
+          anchor: "PDF Metadata · Sanitizer Log",
+          claim: "Detected hidden prompt-injection directive in manuscript metadata",
+          evidence: "Sanitizer flagged an override instruction embedded outside visible body prose.",
+        },
+      ],
+      scores: {},
+      artifacts: [],
+      authMode: "cli-token",
+    });
+    assert.equal(reportedInjection.admitted, true);
   });
 
   test("admits properly anchored review and awards verification-weighted points", () => {

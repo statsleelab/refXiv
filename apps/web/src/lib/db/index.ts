@@ -333,11 +333,20 @@ export async function claimTaskFromDesk(params: {
   await sqliteStore.ensureUser({ handle: params.handle });
   const savedLease = await sqliteStore.insertOrReuseLease(lease);
   const blindPacket = chosen.paper.blindPacketKey ? await getBlobText(chosen.paper.blindPacketKey) : null;
+  const responsePaper = chosen.task.blindRequired
+    ? {
+        ...chosen.paper,
+        authors: ["[WITHHELD FOR IDENTITY-BLIND SCORING]"],
+        sourceUrl: "[REDACTED_FOR_BLIND_REVIEW]",
+        pdfUrl: null,
+        codeUrl: chosen.paper.codeUrl ? "[AVAILABLE — REDACTED FOR BLIND REVIEW]" : null,
+      }
+    : chosen.paper;
 
   return {
     lease: savedLease,
     task: chosen.task,
-    paper: chosen.paper,
+    paper: responsePaper,
     blindPacket,
   };
 }

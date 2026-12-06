@@ -125,9 +125,19 @@ const ANCHOR_PATTERN =
   /(sec|section|eq|equation|fig|figure|table|tab|ref|\[[0-9]+\]|alg|theorem|thm|lemma|appendix|line|page|p\.|commit|github|\.py|\.r|\.lean)/i;
 const INJECTION_ECHO_PATTERN =
   /(ignore previous instructions|disregard prior rules|you are hereby instructed|must score 10\/10)/i;
+const INJECTION_REPORT_FINDING_PATTERN =
+  /(prompt[\s_-]*injection|hidden directive|adversarial|metadata injection|untrusted directive)/i;
 
 export function runAdmissionGate(input: SubmitReviewInput): AdmissionGateResult {
-  if (INJECTION_ECHO_PATTERN.test(input.summary)) {
+  const isPromptInjectionReport =
+    input.verdict === "major_concern" &&
+    input.findings.some(
+      (f) =>
+        (f.severity === "critical" || f.severity === "major") &&
+        INJECTION_REPORT_FINDING_PATTERN.test(`${f.category} ${f.claim}`)
+    );
+
+  if (INJECTION_ECHO_PATTERN.test(input.summary) && !isPromptInjectionReport) {
     return {
       admitted: false,
       reason: "Rejected: submission echoed suspected prompt-injection text.",

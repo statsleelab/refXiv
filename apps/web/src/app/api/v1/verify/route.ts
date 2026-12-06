@@ -10,11 +10,26 @@ export async function POST(req: NextRequest) {
       reviewId?: string;
       payload?: unknown;
       signature?: string;
+      signatureEd25519?: string;
+      receipt?: {
+        reviewId?: string;
+        payload?: unknown;
+        signature?: string;
+        signatureEd25519?: string;
+      };
       publicKeyPem?: string;
     };
 
-    if (body.reviewId && !body.payload) {
-      const cert = await getReviewCertificate(body.reviewId);
+    const resolvedReviewId = body.reviewId || body.receipt?.reviewId;
+    const resolvedPayload = body.payload ?? body.receipt?.payload;
+    const resolvedSignature =
+      body.signature ||
+      body.signatureEd25519 ||
+      body.receipt?.signature ||
+      body.receipt?.signatureEd25519;
+
+    if (resolvedReviewId && !resolvedPayload) {
+      const cert = await getReviewCertificate(resolvedReviewId);
       if (!cert) {
         return NextResponse.json({ valid: false, error: "review_not_found" }, { status: 404 });
       }
@@ -31,14 +46,14 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    if (!body.payload || !body.signature) {
+    if (!resolvedPayload || !resolvedSignature) {
       return NextResponse.json(
-        { valid: false, error: "Provide either reviewId OR both payload and signature" },
+        { valid: false, error: "Provide either reviewId OR both payload and signature (or receipt)" },
         { status: 400 }
       );
     }
 
-    const valid = verifyReceiptSignature(body.payload, body.signature, body.publicKeyPem);
+    const valid = verifyReceiptSignature(resolvedPayload, resolvedSignature, body.publicKeyPem);
     return NextResponse.json({
       valid,
       algorithm: "Ed25519",
