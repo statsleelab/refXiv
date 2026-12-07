@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { computeMerkleRoot, sha256Hex, signReceiptPayload } from "../crypto";
 import { ingestLivePreprint, verifyPaperCitations } from "../ingest";
 import { normalizeModelFamily, runAdmissionGate, type SubmitReviewInput } from "../schema";
-import { buildModelBenchmarks, buildRankedPapers, computeModelCalibrationStats, computePaperScorecard } from "../scoring";
+import { buildModelBenchmarks, buildRankedPapers, computeModelCalibrationStats, computePaperScorecard, filterAndSortRankedPapers } from "../scoring";
 import { getBlobText, putBlob } from "../storage";
 import { sqliteStore } from "./sqlite";
 import type {
@@ -49,81 +49,8 @@ export async function getAllPapersWithScorecards(filters?: {
     reviewsByPaper.get(r.paperId)!.push(r);
   }
 
-  let rows = buildRankedPapers(papers, tasksByPaper, reviewsByPaper, audits, reviews);
-
-  if (filters?.domain && filters.domain !== "All") {
-    const domLower = filters.domain.toLowerCase();
-    rows = rows.filter((row) => row.paper.domains.some((d) => d.toLowerCase().includes(domLower)));
-  }
-
-  if (filters?.query && filters.query.trim()) {
-    const q = filters.query.trim().toLowerCase();
-    rows = rows.filter(
-      (row) =>
-        row.paper.title.toLowerCase().includes(q) ||
-        row.paper.canonicalId.toLowerCase().includes(q) ||
-        row.paper.abstract.toLowerCase().includes(q) ||
-        row.paper.domains.some((d) => d.toLowerCase().includes(q))
-    );
-  }
-
-  if (typeof filters?.minCoverage === "number" && filters.minCoverage > 0) {
-    rows = rows.filter((row) => row.scorecard.coveragePercent >= filters.minCoverage!);
-  }
-
-  if (filters?.humanAuditedOnly) {
-    rows = rows.filter((row) => row.scorecard.humanReviewsCount > 0 || row.scorecard.microAuditsCount > 0);
-  }
-
-  if (filters?.citationCleanOnly) {
-    rows = rows.filter((row) => row.phantomCitationCount === 0 && row.retractedCitationCount === 0);
-  }
-
-  if (filters?.codeOnly) {
-    rows = rows.filter((row) => Boolean(row.paper.codeUrl));
-  }
-
-  const view = filters?.view || "top";
-  if (view === "top") {
-    rows = rows.filter((r) => r.scorecard.eligibleForRanking && r.paper.status !== "flagged");
-    rows.sort((a, b) => (b.scorecard.empiricalBayesRankScore ?? 0) - (a.scorecard.empiricalBayesRankScore ?? 0));
-  } else if (view === "repro") {
-    rows = rows.filter((r) => Boolean(r.paper.codeUrl));
-    rows.sort((a, b) => {
-      if (b.reproducibilitySuccessCount !== a.reproducibilitySuccessCount) {
-        return b.reproducibilitySuccessCount - a.reproducibilitySuccessCount;
-      }
-      const rA = a.scorecard.dimensions.find((d) => d.id === "reproducibility_readiness")?.calibratedMean ?? 0;
-      const rB = b.scorecard.dimensions.find((d) => d.id === "reproducibility_readiness")?.calibratedMean ?? 0;
-      return rB - rA;
-    });
-  } else if (view === "debated") {
-    rows.sort((a, b) => (b.scorecard.overallSd ?? 0) - (a.scorecard.overallSd ?? 0));
-  } else if (view === "trending") {
-    rows.sort((a, b) => {
-      if (b.recentActivityCount !== a.recentActivityCount) return b.recentActivityCount - a.recentActivityCount;
-      return new Date(b.paper.updatedAt).getTime() - new Date(a.paper.updatedAt).getTime();
-    });
-  } else if (view === "flagged") {
-    rows = rows.filter(
-      (r) =>
-        r.phantomCitationCount > 0 ||
-        r.retractedCitationCount > 0 ||
-        r.paper.injectionFlags.length > 0 ||
-        r.paper.status === "flagged"
-    );
-    rows.sort(
-      (a, b) =>
-        b.phantomCitationCount +
-        b.retractedCitationCount +
-        b.paper.injectionFlags.length -
-        (a.phantomCitationCount + a.retractedCitationCount + a.paper.injectionFlags.length)
-    );
-  } else {
-    rows.sort((a, b) => (b.scorecard.empiricalBayesRankScore ?? 0) - (a.scorecard.empiricalBayesRankScore ?? 0));
-  }
-
-  return rows;
+  const rows = buildRankedPapers(papers, tasksByPaper, reviewsByPaper, audits, reviews);
+  return filterAndSortRankedPapers(rows, filters);
 }
 
 export async function getPaperDetail(idOrCanonical: string): Promise<{

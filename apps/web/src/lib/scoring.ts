@@ -233,12 +233,23 @@ export function computePaperScorecard(
     citationTotal > 0 ? Math.round((paper.citationHealth.verified / citationTotal) * 1000) / 1000 : 1;
 
   // Eligibility gate for top verified leaderboard
+  const isSandbox = paper.canonicalId.startsWith("demo:");
+  const isIntegrityFlagged =
+    paper.status === "flagged" ||
+    paper.citationHealth.phantom_suspect > 0 ||
+    paper.citationHealth.retracted > 0 ||
+    paper.injectionFlags.length > 0;
+
   const hasMinModels = independentModelFamilies >= 3 || (independentModelFamilies >= 2 && humanReviewsCount >= 1);
   const hasMinCoverage = coveragePercent >= 50;
   const hasCitationAudit = citationTotal > 0 || tasks.some((t) => t.taskType === "citation" && completedTaskIds.has(t.id));
 
   let eligibilityReason = "Verified leaderboard eligible";
-  if (!hasMinModels) {
+  if (isSandbox) {
+    eligibilityReason = "Synthetic security sandbox fixture (excluded from verified rankings)";
+  } else if (isIntegrityFlagged) {
+    eligibilityReason = "Flagged for citation or ingestion security review";
+  } else if (!hasMinModels) {
     eligibilityReason = `Needs ${Math.max(3 - independentModelFamilies, 1)} more independent model family or human review`;
   } else if (!hasMinCoverage) {
     eligibilityReason = `Coverage ${coveragePercent}% < 50% threshold`;
@@ -246,7 +257,7 @@ export function computePaperScorecard(
     eligibilityReason = "Awaiting deterministic citation audit";
   }
 
-  const eligibleForRanking = hasMinModels && hasMinCoverage && hasCitationAudit;
+  const eligibleForRanking = hasMinModels && hasMinCoverage && hasCitationAudit && !isSandbox && !isIntegrityFlagged;
 
   // Empirical Bayes shrinkage score toward prior mu0 = 6.5 (with k = 3.0)
   // Plus a gentle verification-coverage & citation-integrity adjustment so verified clean papers rank reliably
@@ -430,4 +441,141 @@ export function buildModelBenchmarks(
 // Re-export unused parameter safe check helper
 export function countFlaggedCitations(citations: PaperCitation[]): number {
   return citations.filter((c) => c.status === "phantom_suspect" || c.status === "retracted").length;
+}
+
+export type RankingView = "top" | "repro" | "debated" | "trending" | "flagged" | "all";
+
+function scoreTieBreak(a: RankedPaperRow, b: RankedPaperRow): number {
+  const ebDiff = (b.scorecard.empiricalBayesRankScore ?? -1) - (a.scorecard.empiricalBayesRankScore ?? -1);
+  if (ebDiff !== 0) return ebDiff;
+  const calDiff = (b.scorecard.calibratedOverall ?? -1) - (a.scorecard.calibratedOverall ?? -1);
+  if (calDiff !== 0) return calDiff;
+  const covDiff = b.scorecard.coveragePercent - a.scorecard.coveragePercent;
+  if (covDiff !== 0) return covDiff;
+  return b.paper.publishedAt.localeCompare(a.paper.publishedAt);
+}
+
+export function filterAndSortRankedPapers(
+  rowsInput: RankedPaperRow[],
+  filters?: {
+    view?: RankingView;
+    domain?: string;
+    query?: string;
+    minCoverage?: number;
+    humanAuditedOnly?: boolean;
+    citationCleanOnly?: boolean;
+    codeOnly?: boolean;
+  }
+): RankedPaperRow[] {
+  let rows = [...rowsInput];
+
+  if (filters?.domain && filters.domain !== "All") {
+    const domLower = filters.domain.toLowerCase();
+    rows = rows.filter((row) => row.paper.domains.some((d) => d.toLowerCase().includes(domLower)));
+  }
+
+  if (filters?.query && filters.query.trim()) {
+    const q = filters.query.trim().toLowerCase();
+    rows = rows.filter(
+      (row) =>
+        row.paper.title.toLowerCase().includes(q) ||
+        row.paper.canonicalId.toLowerCase().includes(q) ||
+        row.paper.abstract.toLowerCase().includes(q) ||
+        row.paper.domains.some((d) => d.toLowerCase().includes(q))
+    );
+  }
+
+  if (typeof filters?.minCoverage === "number" && filters.minCoverage > 0) {
+    rows = rows.filter((row) => row.scorecard.coveragePercent >= filters.minCoverage!);
+  }
+
+  if (filters?.humanAuditedOnly) {
+    rows = rows.filter((row) => row.scorecard.humanReviewsCount > 0 || row.scorecard.microAuditsCount > 0);
+  }
+
+  if (filters?.citationCleanOnly) {
+    rows = rows.filter((row) => row.phantomCitationCount === 0 && row.retractedCitationCount === 0);
+  }
+
+  if (filters?.codeOnly) {
+    rows = rows.filter((row) => Boolean(row.paper.codeUrl));
+  }
+
+  const view: RankingView = filters?.view || "top";
+  if (view === "top") {
+    rows = rows.filter(
+      (r) => r.scorecard.eligibleForRanking && r.paper.status !== "flagged" && !r.paper.canonicalId.startsWith("demo:")
+    );
+    rows.sort(scoreTieBreak);
+  } else if (view === "repro") {
+    rows = rows.filter((r) => Boolean(r.paper.codeUrl) && !r.paper.canonicalId.startsWith("demo:"));
+    rows.sort((a, b) => {
+      if (b.reproducibilitySuccessCount !== a.reproducibilitySuccessCount) {
+        return b.reproducibilitySuccessCount - a.reproducibilitySuccessCount;
+      }
+      const rA = a.scorecard.dimensions.find((d) => d.id === "reproducibility_readiness")?.calibratedMean ?? -1;
+      const rB = b.scorecard.dimensions.find((d) => d.id === "reproducibility_readiness")?.calibratedMean ?? -1;
+      if (rB !== rA) return rB - rA;
+      return scoreTieBreak(a, b);
+    });
+  } else if (view === "debated") {
+    rows = rows.filter(
+      (r) =>
+        !r.paper.canonicalId.startsWith("demo:") &&
+        r.paper.status !== "flagged" &&
+        r.scorecard.overallSd !== null
+    );
+    rows.sort((a, b) => {
+      const sdDiff = (b.scorecard.overallSd ?? 0) - (a.scorecard.overallSd ?? 0);
+      if (sdDiff !== 0) return sdDiff;
+      const revDiff = b.scorecard.totalReviewsCount - a.scorecard.totalReviewsCount;
+      if (revDiff !== 0) return revDiff;
+      return scoreTieBreak(a, b);
+    });
+  } else if (view === "trending") {
+    rows = rows.filter((r) => !r.paper.canonicalId.startsWith("demo:"));
+    rows.sort((a, b) => {
+      if (b.recentActivityCount !== a.recentActivityCount) {
+        return b.recentActivityCount - a.recentActivityCount;
+      }
+      if (b.scorecard.microAuditsCount !== a.scorecard.microAuditsCount) {
+        return b.scorecard.microAuditsCount - a.scorecard.microAuditsCount;
+      }
+      const timeDiff = new Date(b.paper.updatedAt).getTime() - new Date(a.paper.updatedAt).getTime();
+      if (timeDiff !== 0) return timeDiff;
+      return scoreTieBreak(a, b);
+    });
+  } else if (view === "flagged") {
+    rows = rows.filter(
+      (r) =>
+        r.phantomCitationCount > 0 ||
+        r.retractedCitationCount > 0 ||
+        r.paper.citationHealth.mismatch > 0 ||
+        r.paper.injectionFlags.length > 0 ||
+        r.paper.status === "flagged"
+    );
+    rows.sort((a, b) => {
+      const sevA =
+        (a.phantomCitationCount + a.retractedCitationCount + a.paper.injectionFlags.length) * 10 +
+        a.paper.citationHealth.mismatch;
+      const sevB =
+        (b.phantomCitationCount + b.retractedCitationCount + b.paper.injectionFlags.length) * 10 +
+        b.paper.citationHealth.mismatch;
+      if (sevB !== sevA) return sevB - sevA;
+      return new Date(b.paper.updatedAt).getTime() - new Date(a.paper.updatedAt).getTime();
+    });
+  } else {
+    const tierOf = (r: RankedPaperRow): number => {
+      if (r.paper.canonicalId.startsWith("demo:") || r.paper.status === "flagged") return 2;
+      if (r.scorecard.eligibleForRanking) return 0;
+      return 1;
+    };
+    rows.sort((a, b) => {
+      const tDiff = tierOf(a) - tierOf(b);
+      if (tDiff !== 0) return tDiff;
+      return scoreTieBreak(a, b);
+    });
+  }
+
+  return rows;
 }

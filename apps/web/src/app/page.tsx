@@ -157,10 +157,12 @@ export default async function HomePage() {
 
                   <div className="dual-meter">
                     <div>
-                      <span className="meter-label">Calibrated Quality</span>
+                      <span className="meter-label">EB Rank (Calib)</span>
                       <span className="meter-num" style={{ color: "var(--accent-primary)" }}>
-                        {scorecard.calibratedOverall?.toFixed(2) ?? "—"}
-                        <span className="muted" style={{ fontSize: "12px", fontWeight: 400 }}>/10</span>
+                        {scorecard.empiricalBayesRankScore?.toFixed(2) ?? "—"}
+                        <span className="muted" style={{ fontSize: "12px", fontWeight: 400 }}>
+                          {" "}({scorecard.calibratedOverall?.toFixed(2) ?? "—"})
+                        </span>
                       </span>
                     </div>
                     <div>

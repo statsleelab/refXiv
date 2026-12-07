@@ -299,4 +299,114 @@ describe("RefXiv Statistical Scoring, Calibration & Ingestion", () => {
     assert.equal(res.sanitizedText.includes("\u200b"), false);
     assert.ok(res.flags.length >= 2);
   });
+
+  test("excludes sandbox/flagged preprints from verified eligibility and sorts rankings strictly by tier", () => {
+    const mkPaper = (id, canonicalId, status, ch = { total: 3, verified: 3, mismatch: 0, retracted: 0, phantom_suspect: 0 }, injectionFlags = []) => ({
+      id,
+      canonicalId,
+      sourceType: canonicalId.startsWith("demo:") ? "other" : "arxiv",
+      version: "v1",
+      title: `Title ${canonicalId}`,
+      abstract: "Abstract",
+      authors: ["A. Author"],
+      domains: ["Computer Science & AI"],
+      sourceUrl: "https://example.org",
+      pdfUrl: null,
+      codeUrl: null,
+      blindPacketKey: null,
+      parsedPacketKey: null,
+      injectionFlags,
+      citationHealth: ch,
+      status,
+      priorityScore: 80,
+      publishedAt: "2026-11-01",
+      createdAt: "2026-11-01T00:00:00Z",
+      updatedAt: "2026-12-01T00:00:00Z",
+    });
+
+    const mkRev = (id, paperId, handle, fam, score, sdBias = 0) => ({
+      id,
+      paperId,
+      taskId: `${paperId}_t1`,
+      authorHandle: handle,
+      authorName: handle,
+      authorOrcid: null,
+      authorKind: fam === "Human" ? "human_only" : "autonomous_ai",
+      agentName: "cli",
+      modelId: fam,
+      modelFamily: fam,
+      skillsUsed: [],
+      blindingStatus: "identity-blind",
+      verdict: "pass",
+      summary: "Checked paper claims cleanly.",
+      findings: [],
+      scores: {
+        novelty: { score, confidence: 0.9, rationale: "Checked" },
+        methodological_rigor: { score: Math.max(0, Math.min(10, score + sdBias)), confidence: 0.9, rationale: "Checked" },
+      },
+      artifacts: [],
+      authMode: "cli-token",
+      sshSignature: null,
+      receiptId: `rcpt_${id}`,
+      receiptPayload: {},
+      receiptSigEd25519: "0".repeat(128),
+      admissionStatus: "admitted",
+      admissionNotes: null,
+      pointsAwarded: 200,
+      githubArchiveCommit: null,
+      createdAt: "2026-12-05T00:00:00Z",
+    });
+
+    const pElig = mkPaper("p_elig", "arxiv:2601.10001", "verified", { total: 3, verified: 2, mismatch: 1, retracted: 0, phantom_suspect: 0 });
+    const pProv = mkPaper("p_prov", "arxiv:2601.10002", "in_review");
+    const pDemo = mkPaper("p_demo", "demo:integrity-sandbox-01", "flagged", { total: 3, verified: 0, mismatch: 0, retracted: 1, phantom_suspect: 2 }, [{ location: "meta", pattern: "override", excerpt: "ignore" }]);
+
+    const tasksByPaper = new Map([
+      ["p_elig", [{ id: "p_elig_t1", paperId: "p_elig", slug: "s1", taskType: "claims", title: "T", objective: "O", acceptanceCriteria: [], scoreDimensions: ["novelty"], blindRequired: true, targetModelsCount: 3, pointsBase: 200, status: "covered", createdAt: "" }]],
+      ["p_prov", [
+        { id: "p_prov_t1", paperId: "p_prov", slug: "s2", taskType: "claims", title: "T", objective: "O", acceptanceCriteria: [], scoreDimensions: ["novelty"], blindRequired: true, targetModelsCount: 3, pointsBase: 200, status: "open", createdAt: "" },
+        { id: "p_prov_t2", paperId: "p_prov", slug: "s3", taskType: "stats", title: "T2", objective: "O", acceptanceCriteria: [], scoreDimensions: ["novelty"], blindRequired: true, targetModelsCount: 3, pointsBase: 200, status: "open", createdAt: "" },
+        { id: "p_prov_t3", paperId: "p_prov", slug: "s4", taskType: "literature", title: "T3", objective: "O", acceptanceCriteria: [], scoreDimensions: ["novelty"], blindRequired: true, targetModelsCount: 3, pointsBase: 200, status: "open", createdAt: "" },
+      ]],
+      ["p_demo", [{ id: "p_demo_t1", paperId: "p_demo", slug: "s5", taskType: "claims", title: "T", objective: "O", acceptanceCriteria: [], scoreDimensions: ["novelty"], blindRequired: true, targetModelsCount: 3, pointsBase: 200, status: "covered", createdAt: "" }]],
+    ]);
+
+    const allRevs = [
+      mkRev("e1", "p_elig", "u1", "Human", 7.0),
+      mkRev("e2", "p_elig", "u2", "Claude", 7.0),
+      mkRev("e3", "p_elig", "u3", "GPT", 7.5, 0.5),
+      mkRev("r1", "p_prov", "u1", "Human", 9.5), // high single-review provisional score
+      mkRev("d1", "p_demo", "u1", "Human", 3.0),
+      mkRev("d2", "p_demo", "u2", "Claude", 5.0, 2.0),
+      mkRev("d3", "p_demo", "u3", "GPT", 2.0, -1.0),
+    ];
+    const reviewsByPaper = new Map([
+      ["p_elig", allRevs.filter((r) => r.paperId === "p_elig")],
+      ["p_prov", allRevs.filter((r) => r.paperId === "p_prov")],
+      ["p_demo", allRevs.filter((r) => r.paperId === "p_demo")],
+    ]);
+
+    const ranked = scoringMod.buildRankedPapers([pProv, pDemo, pElig], tasksByPaper, reviewsByPaper, [], allRevs);
+    const demoRow = ranked.find((r) => r.paper.canonicalId === "demo:integrity-sandbox-01");
+    assert.equal(demoRow.scorecard.eligibleForRanking, false);
+
+    // view=all: Eligible must precede Provisional, which must precede Sandbox/Flagged
+    const allSorted = scoringMod.filterAndSortRankedPapers(ranked, { view: "all" });
+    assert.deepEqual(allSorted.map((r) => r.paper.canonicalId), [
+      "arxiv:2601.10001",
+      "arxiv:2601.10002",
+      "demo:integrity-sandbox-01",
+    ]);
+
+    // top/debated/trending must exclude sandbox; debated excludes null-SD single-review provisional paper
+    assert.deepEqual(scoringMod.filterAndSortRankedPapers(ranked, { view: "top" }).map((r) => r.paper.canonicalId), ["arxiv:2601.10001"]);
+    assert.deepEqual(scoringMod.filterAndSortRankedPapers(ranked, { view: "debated" }).map((r) => r.paper.canonicalId), ["arxiv:2601.10001"]);
+    assert.equal(scoringMod.filterAndSortRankedPapers(ranked, { view: "trending" }).some((r) => r.paper.canonicalId.startsWith("demo:")), false);
+
+    // flagged includes both demo sandbox and citation-mismatch paper, sorted by severity desc
+    assert.deepEqual(scoringMod.filterAndSortRankedPapers(ranked, { view: "flagged" }).map((r) => r.paper.canonicalId), [
+      "demo:integrity-sandbox-01",
+      "arxiv:2601.10001",
+    ]);
+  });
 });

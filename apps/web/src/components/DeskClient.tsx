@@ -132,7 +132,7 @@ export function DeskClient({ initialTasks }: { initialTasks: DeskItem[] }) {
                   {task.pointsBase} pts
                 </span>
                 <span className="font-mono muted" style={{ fontSize: "12px" }}>
-                  · {activeLeases.length} active lease{activeLeases.length === 1 ? "" : "s"} · {completedReviews} review{completedReviews === 1 ? "" : "s"}
+                  {activeLeases.length} active lease{activeLeases.length === 1 ? "" : "s"} · {completedReviews} review{completedReviews === 1 ? "" : "s"}
                 </span>
               </div>
 

@@ -44,6 +44,7 @@ export default async function BenchmarksPage() {
             width="100%"
             height={Math.max(160, models.length * 42 + 40)}
             viewBox={`0 0 760 ${Math.max(160, models.length * 42 + 40)}`}
+            style={{ minWidth: "640px" }}
             role="img"
             aria-label="Model sycophancy offset chart"
           >
@@ -135,7 +136,7 @@ export default async function BenchmarksPage() {
                 <td className="font-mono" style={{ fontWeight: 600, color: "var(--status-verified-fg)" }}>
                   {m.precisionRate !== null ? `${m.precisionRate}%` : "—"}
                   <span className="muted" style={{ fontWeight: 400, marginLeft: "6px" }}>
-                    ({m.humanConfirmCount}✓ / {m.humanDisputeCount}✗)
+                    ({m.humanConfirmCount}✓ / {m.humanDisputeCount}✗{m.humanFalsePositiveCount > 0 ? ` / ${m.humanFalsePositiveCount} FP` : ""})
                   </span>
                 </td>
                 <td className="font-mono">

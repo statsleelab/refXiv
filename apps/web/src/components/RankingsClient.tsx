@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { useMemo, useState } from "react";
+import { filterAndSortRankedPapers, type RankingView } from "@/lib/scoring";
 import type { RankedPaperRow } from "@/lib/types";
 import { AlertTriangle, CheckCircle2, Code2, ShieldAlert, Users } from "lucide-react";
 
-type ViewTab = "top" | "repro" | "debated" | "trending" | "flagged" | "all";
+type ViewTab = RankingView;
 
 const VIEW_TABS: Array<{ id: ViewTab; label: string; subtitle: string }> = [
   {
@@ -16,27 +17,27 @@ const VIEW_TABS: Array<{ id: ViewTab; label: string; subtitle: string }> = [
   {
     id: "repro",
     label: "Reproducibility Champions",
-    subtitle: "Preprints with public repositories where code artifacts and manuscript tables were independently verified.",
+    subtitle: "Preprints with public repositories, ranked by verified execution runs and Reproducibility Readiness score.",
   },
   {
     id: "debated",
     label: "Most Debated",
-    subtitle: "High reviewer disagreement (SD). Priority queue for human domain experts to arbitrate.",
+    subtitle: "Verified real preprints with multi-review score dispersion (SD). Priority queue for human domain experts to arbitrate.",
   },
   {
     id: "trending",
     label: "Trending",
-    subtitle: "Highest review and audit momentum over the past 7 days.",
+    subtitle: "Highest review and human audit momentum over the past 7 days (excluding sandbox fixtures).",
   },
   {
     id: "flagged",
     label: "Citation & Integrity Watch",
-    subtitle: "Unresolved verification flags (phantom references, retracted citations, or prompt-injection alerts). Author rebuttals are linked alongside.",
+    subtitle: "Unresolved verification flags (phantom references, retracted citations, metadata mismatches, or prompt-injection alerts).",
   },
   {
     id: "all",
     label: "All Preprints",
-    subtitle: "Complete catalog including newly queued papers awaiting coverage thresholds.",
+    subtitle: "Complete catalog ordered strictly by verification tier (Eligible, Provisional, then Sandbox/Flagged) and calibrated rank.",
   },
 ];
 
@@ -66,70 +67,15 @@ export function RankingsClient({
   }, [initialRows]);
 
   const filtered = useMemo(() => {
-    let list = [...initialRows];
-
-    if (domain !== "All") {
-      list = list.filter((r) => r.paper.domains.includes(domain));
-    }
-    if (query.trim()) {
-      const q = query.trim().toLowerCase();
-      list = list.filter(
-        (r) =>
-          r.paper.title.toLowerCase().includes(q) ||
-          r.paper.canonicalId.toLowerCase().includes(q) ||
-          r.paper.abstract.toLowerCase().includes(q)
-      );
-    }
-    if (minCoverage > 0) {
-      list = list.filter((r) => r.scorecard.coveragePercent >= minCoverage);
-    }
-    if (humanOnly) {
-      list = list.filter((r) => r.scorecard.humanReviewsCount > 0 || r.scorecard.microAuditsCount > 0);
-    }
-    if (cleanOnly) {
-      list = list.filter((r) => r.phantomCitationCount === 0 && r.retractedCitationCount === 0);
-    }
-    if (codeOnly) {
-      list = list.filter((r) => Boolean(r.paper.codeUrl));
-    }
-
-    if (view === "top") {
-      list = list.filter((r) => r.scorecard.eligibleForRanking && r.paper.status !== "flagged");
-      list.sort((a, b) => (b.scorecard.empiricalBayesRankScore ?? 0) - (a.scorecard.empiricalBayesRankScore ?? 0));
-    } else if (view === "repro") {
-      list = list.filter((r) => Boolean(r.paper.codeUrl));
-      list.sort((a, b) => {
-        if (b.reproducibilitySuccessCount !== a.reproducibilitySuccessCount) {
-          return b.reproducibilitySuccessCount - a.reproducibilitySuccessCount;
-        }
-        const rA = a.scorecard.dimensions.find((d) => d.id === "reproducibility_readiness")?.calibratedMean ?? 0;
-        const rB = b.scorecard.dimensions.find((d) => d.id === "reproducibility_readiness")?.calibratedMean ?? 0;
-        return rB - rA;
-      });
-    } else if (view === "debated") {
-      list.sort((a, b) => (b.scorecard.overallSd ?? 0) - (a.scorecard.overallSd ?? 0));
-    } else if (view === "trending") {
-      list.sort((a, b) => b.recentActivityCount - a.recentActivityCount);
-    } else if (view === "flagged") {
-      list = list.filter(
-        (r) =>
-          r.phantomCitationCount > 0 ||
-          r.retractedCitationCount > 0 ||
-          r.paper.injectionFlags.length > 0 ||
-          r.paper.status === "flagged"
-      );
-      list.sort(
-        (a, b) =>
-          b.phantomCitationCount +
-          b.retractedCitationCount +
-          b.paper.injectionFlags.length -
-          (a.phantomCitationCount + a.retractedCitationCount + a.paper.injectionFlags.length)
-      );
-    } else {
-      list.sort((a, b) => (b.scorecard.empiricalBayesRankScore ?? 0) - (a.scorecard.empiricalBayesRankScore ?? 0));
-    }
-
-    return list;
+    return filterAndSortRankedPapers(initialRows, {
+      view,
+      domain,
+      query,
+      minCoverage,
+      humanAuditedOnly: humanOnly,
+      citationCleanOnly: cleanOnly,
+      codeOnly,
+    });
   }, [initialRows, view, domain, query, minCoverage, humanOnly, cleanOnly, codeOnly]);
 
   const activeMeta = VIEW_TABS.find((v) => v.id === view)!;
@@ -254,6 +200,15 @@ export function RankingsClient({
                 const ch = paper.citationHealth;
                 const hasFlag =
                   ch.phantom_suspect > 0 || ch.retracted > 0 || paper.injectionFlags.length > 0;
+                const reproScore =
+                  scorecard.dimensions.find((d) => d.id === "reproducibility_readiness")?.calibratedMean ?? null;
+                const rankTierLabel = paper.canonicalId.startsWith("demo:")
+                  ? "Sandbox"
+                  : paper.status === "flagged"
+                  ? "Flagged"
+                  : scorecard.eligibleForRanking
+                  ? "Eligible"
+                  : "Provisional";
 
                 return (
                   <tr key={paper.id}>
@@ -294,7 +249,7 @@ export function RankingsClient({
                         {scorecard.empiricalBayesRankScore !== null ? scorecard.empiricalBayesRankScore.toFixed(2) : "—"}
                       </div>
                       <span className="muted" style={{ fontSize: "11px" }}>
-                        {scorecard.eligibleForRanking ? "Eligible" : "Provisional"}
+                        {rankTierLabel}
                       </span>
                     </td>
                     <td className="font-mono" style={{ fontSize: "12.5px" }}>
@@ -304,6 +259,14 @@ export function RankingsClient({
                       <div className="muted">
                         Raw: {scorecard.rawOverall?.toFixed(2) ?? "—"} · SD {scorecard.overallSd?.toFixed(2) ?? "—"}
                       </div>
+                      {view === "repro" && (
+                        <div style={{ color: "var(--accent-primary)", marginTop: "2px" }}>
+                          Repro: <strong>{reproScore !== null ? `${reproScore.toFixed(1)}/10` : "—"}</strong>
+                          {row.reproducibilitySuccessCount > 0
+                            ? ` · ${row.reproducibilitySuccessCount} verified ${row.reproducibilitySuccessCount === 1 ? "run" : "runs"}`
+                            : ""}
+                        </div>
+                      )}
                     </td>
                     <td style={{ minWidth: "125px" }}>
                       <div className="row-between" style={{ fontSize: "12px", marginBottom: "4px" }}>
@@ -338,10 +301,19 @@ export function RankingsClient({
                       )}
                     </td>
                     <td className="font-mono" style={{ fontSize: "12px" }}>
-                      <div>{scorecard.independentModelFamilies} model families</div>
-                      <div className="muted">
-                        {scorecard.humanReviewsCount} human · {scorecard.microAuditsCount} audits
+                      <div>
+                        {scorecard.independentModelFamilies} model{" "}
+                        {scorecard.independentModelFamilies === 1 ? "family" : "families"}
                       </div>
+                      <div className="muted">
+                        {scorecard.humanReviewsCount} human · {scorecard.microAuditsCount}{" "}
+                        {scorecard.microAuditsCount === 1 ? "audit" : "audits"}
+                      </div>
+                      {view === "trending" && (
+                        <div style={{ color: "var(--accent-primary)", marginTop: "2px" }}>
+                          Activity score: {row.recentActivityCount}
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );
