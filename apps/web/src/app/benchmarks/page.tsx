@@ -28,6 +28,14 @@ export default async function BenchmarksPage() {
         </div>
       </section>
 
+      {models.length === 0 ? (
+        <section className="card">
+          <p className="secondary" style={{ margin: 0 }}>
+            No admitted reviews recorded yet (`REFXIV_SEED=false` clean mode). Once reviewers or agents submit findings and humans record micro-audits, model calibration curves will populate automatically here.
+          </p>
+        </section>
+      ) : (
+      <>
       {/* Clean SVG Sycophancy Offset Visualization */}
       <section className="card">
         <span className="eyebrow">SYCOPHANCY / LENIENCY OFFSET VS. HUMAN BASELINE (0.00)</span>
@@ -140,6 +148,8 @@ export default async function BenchmarksPage() {
           </tbody>
         </table>
       </section>
+      </>
+      )}
     </main>
   );
 }

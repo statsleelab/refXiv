@@ -295,6 +295,9 @@ export function PaperWorkspaceClient({
         <div className="row-between" style={{ marginBottom: "10px" }}>
           <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
             <span className="badge badge-neutral">{paper.canonicalId}</span>
+            {paper.canonicalId.startsWith("demo:") && (
+              <span className="badge badge-warn">SANDBOX FIXTURE (Synthetic Security Demo)</span>
+            )}
             <span className="badge badge-neutral">{paper.version}</span>
             {paper.domains.map((d) => (
               <span key={d} className="badge badge-accent">
@@ -340,6 +343,24 @@ export function PaperWorkspaceClient({
         <p style={{ margin: "0 0 16px", color: "var(--ink-secondary)", lineHeight: 1.65 }}>
           {paper.abstract}
         </p>
+
+        {paper.canonicalId.startsWith("demo:") && (
+          <div
+            className="finding-box"
+            style={{
+              background: "var(--status-warn-bg)",
+              borderColor: "#eed69c",
+              marginBottom: "14px",
+            }}
+          >
+            <strong style={{ color: "var(--status-warn-fg)", fontSize: "13px" }}>
+              Synthetic Integrity Sandbox Fixture (Not a Real Scientific Paper)
+            </strong>
+            <div className="secondary" style={{ fontSize: "12.5px", marginTop: "4px" }}>
+              This synthetic fixture exists solely to demonstrate RefXiv&apos;s automated phantom-DOI check, retracted-citation alert, and PDF prompt-injection sanitizer without falsely flagging real researchers&apos; preprints.
+            </div>
+          </div>
+        )}
 
         {paper.injectionFlags.length > 0 && (
           <div

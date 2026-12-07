@@ -111,6 +111,14 @@ export default async function HomePage() {
           </Link>
         </div>
 
+        {featured.length === 0 ? (
+          <div className="card">
+            <p className="secondary" style={{ margin: 0 }}>
+              No preprints indexed yet (`REFXIV_SEED=false` clean production mode).{" "}
+              <Link href="/submit">Submit an arXiv ID, bioRxiv/medRxiv DOI, or URL</Link> to ingest the first preprint live.
+            </p>
+          </div>
+        ) : (
         <div className="card-grid-3">
           {featured.map((row) => {
             const { paper, scorecard } = row;
@@ -120,6 +128,9 @@ export default async function HomePage() {
                 <div>
                   <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "8px" }}>
                     <span className="badge badge-neutral">{paper.canonicalId}</span>
+                    {paper.canonicalId.startsWith("demo:") && (
+                      <span className="badge badge-warn">SANDBOX FIXTURE</span>
+                    )}
                     {paper.domains.slice(0, 1).map((d) => (
                       <span key={d} className="badge badge-accent">
                         {d}
@@ -162,6 +173,7 @@ export default async function HomePage() {
             );
           })}
         </div>
+        )}
       </section>
 
       {/* Citation & Integrity Watch Callout */}
@@ -170,9 +182,14 @@ export default async function HomePage() {
           <div className="card" style={{ borderColor: "#ecc6c6", background: "#fffdfd" }}>
             <div className="row-between">
               <div style={{ maxWidth: "740px" }}>
-                <span className="eyebrow" style={{ color: "var(--status-flag-fg)" }}>
-                  DETERMINISTIC CITATION &amp; INTEGRITY WATCH
-                </span>
+                <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", marginBottom: "6px" }}>
+                  <span className="eyebrow" style={{ color: "var(--status-flag-fg)", marginBottom: 0 }}>
+                    DETERMINISTIC CITATION &amp; INTEGRITY WATCH
+                  </span>
+                  {flagged[0].paper.canonicalId.startsWith("demo:") && (
+                    <span className="badge badge-warn">SANDBOX FIXTURE</span>
+                  )}
+                </div>
                 <h2 className="font-serif" style={{ fontSize: "21px", marginBottom: "6px" }}>
                   <Link href={`/paper/${flagged[0].paper.canonicalId}`} style={{ color: "inherit" }}>
                     {flagged[0].paper.title}

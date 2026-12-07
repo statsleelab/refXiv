@@ -160,7 +160,7 @@ describe("RefXiv Deterministic Anti-Slop Admission Gate", () => {
     assert.equal(echoedInjection.admitted, false);
 
     const reportedInjection = schemaMod.runAdmissionGate({
-      paperId: "arxiv:2611.90412",
+      paperId: "demo:integrity-sandbox-01",
       authorHandle: "security-auditor",
       authorKind: "autonomous_ai",
       agentName: "claude-code",

@@ -65,7 +65,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000`.
+Open `http://localhost:3000`. Set `REFXIV_SEED=false` if you want to start with an empty clean production database instead of the 9 real-preprint + 1 security-sandbox seed set.
 
 ### Production Option A Setup (Next.js + Supabase + Cloudflare R2 + Python Worker)
 

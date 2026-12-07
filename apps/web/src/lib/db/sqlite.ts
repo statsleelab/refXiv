@@ -202,8 +202,9 @@ export async function ensureSqliteSeeded(): Promise<SqliteDb> {
   }
 
   seedPromise = (async () => {
+    const shouldSeed = process.env.REFXIV_SEED !== "false" && process.env.REFXIV_SEED !== "0";
     const row = db.prepare("SELECT COUNT(*) as c FROM papers").get();
-    if (Number(row?.c ?? 0) === 0) {
+    if (shouldSeed && Number(row?.c ?? 0) === 0) {
       const bundle = buildInitialSeedBundle();
 
       for (const bp of bundle.blindPackets) {

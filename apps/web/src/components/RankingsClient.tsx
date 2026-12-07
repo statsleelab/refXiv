@@ -263,6 +263,9 @@ export function RankingsClient({
                     <td style={{ maxWidth: "440px" }}>
                       <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "5px" }}>
                         <span className="badge badge-neutral">{paper.canonicalId}</span>
+                        {paper.canonicalId.startsWith("demo:") && (
+                          <span className="badge badge-warn">SANDBOX FIXTURE</span>
+                        )}
                         {paper.domains.slice(0, 2).map((d) => (
                           <span key={d} className="badge badge-accent">
                             {d}
