@@ -76,8 +76,11 @@ export default async function ContributorProfilePage({
                   <span className="badge badge-accent">{review.authorKind}</span>
                   <span className="badge badge-neutral font-mono">{review.modelId}</span>
                   <span className="badge badge-neutral">{review.verdict}</span>
+                  <span className={`badge ${review.authStatus === "verified" ? "badge-verified" : "badge-warn"}`}>
+                    identity {review.authStatus}
+                  </span>
                   <span className="font-mono" style={{ fontSize: "12px", fontWeight: 600 }}>
-                    +{review.pointsAwarded} pts
+                    {review.pointsAwarded} pts earned
                   </span>
                 </div>
                 <Link href={`/c/${review.id}`} className="btn btn-secondary btn-sm">

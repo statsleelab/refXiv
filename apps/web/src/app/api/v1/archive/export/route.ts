@@ -1,6 +1,7 @@
 import { runArchiveBatchCommit } from "@/lib/db";
 import { sqliteStore } from "@/lib/db/sqlite";
-import { NextResponse } from "next/server";
+import { isAdminRequest } from "@/lib/auth";
+import { NextResponse, type NextRequest } from "next/server";
 
 export const dynamic = "force-dynamic";
 
@@ -9,7 +10,9 @@ export async function GET() {
     sqliteStore.getArchiveBatches(),
     sqliteStore.getAllReviews(),
   ]);
-  const unbatched = reviews.filter((r) => !r.githubArchiveCommit && r.admissionStatus === "admitted");
+  const unbatched = reviews.filter(
+    (r) => !r.githubArchiveCommit && r.admissionStatus === "admitted" && r.authStatus === "verified"
+  );
   return NextResponse.json(
     {
       archiveBatches: batches,
@@ -24,7 +27,11 @@ export async function GET() {
   );
 }
 
-export async function POST() {
+/** Sealing a batch changes ledger state, so it is operator-only (Authorization: Bearer $REFXIV_ADMIN_TOKEN). */
+export async function POST(req: NextRequest) {
+  if (!isAdminRequest(req)) {
+    return NextResponse.json({ error: "forbidden", message: "Operator token required." }, { status: 403 });
+  }
   const batch = await runArchiveBatchCommit();
   if (!batch) {
     return NextResponse.json({

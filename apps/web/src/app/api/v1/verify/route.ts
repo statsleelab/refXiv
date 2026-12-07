@@ -53,9 +53,25 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const valid = verifyReceiptSignature(resolvedPayload, resolvedSignature, body.publicKeyPem);
+    // Receipts are only meaningful against THIS server's key. A caller-supplied key proves nothing
+    // about RefXiv, so that case is reported separately and never as a valid RefXiv receipt.
+    const signedByThisServer = verifyReceiptSignature(resolvedPayload, resolvedSignature);
+    if (body.publicKeyPem) {
+      const matchesSuppliedKey = verifyReceiptSignature(resolvedPayload, resolvedSignature, body.publicKeyPem);
+      return NextResponse.json({
+        valid: signedByThisServer,
+        signedByThisServer,
+        matchesSuppliedKey,
+        algorithm: "Ed25519",
+        keyFingerprint: getPublicKeyFingerprint(),
+        note: signedByThisServer
+          ? "Signed by this RefXiv server."
+          : "NOT a RefXiv receipt. The signature may match the key you supplied, but that key is not this server's.",
+      });
+    }
     return NextResponse.json({
-      valid,
+      valid: signedByThisServer,
+      signedByThisServer,
       algorithm: "Ed25519",
       keyFingerprint: getPublicKeyFingerprint(),
     });

@@ -81,15 +81,20 @@ export default async function CertificatePage({
               <span className="font-mono">{review.receiptPayload.issuedAt}</span>
             </div>
             <div>
-              <span className="muted">Blinding / Verdict: </span>
+              <span className="muted">Verdict: </span>
+              <span className="font-mono">{review.verdict}</span>
+            </div>
+            <div>
+              <span className="muted">Identity / Evidence: </span>
               <span className="font-mono">
-                {review.blindingStatus} · {review.verdict}
+                {review.authStatus} · {review.evidenceLevel.replace(/_/g, " ")} ({review.quotesVerified} quote
+                {review.quotesVerified === 1 ? "" : "s"} verified)
               </span>
             </div>
             <div>
-              <span className="muted">Points / Micro-Audits: </span>
+              <span className="muted">Points earned / Audit votes: </span>
               <span className="font-mono">
-                +{review.pointsAwarded} pts · {audits.length} audit votes
+                {review.pointsAwarded} pts (from human-confirmed findings) · {audits.length} audit votes
               </span>
             </div>
           </div>

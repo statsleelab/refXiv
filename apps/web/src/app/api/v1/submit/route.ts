@@ -1,80 +1,71 @@
 import { verifyGithubSshSignature } from "@/lib/crypto";
 import { submitStructuredReview } from "@/lib/db";
+import { fail, json, limited, preflight, readJsonBody, resolveCaller } from "@/lib/http";
 import { SubmitReviewSchema } from "@/lib/schema";
-import { NextResponse, type NextRequest } from "next/server";
+import type { NextRequest } from "next/server";
 
 export const dynamic = "force-dynamic";
+export const OPTIONS = preflight;
 
 export async function POST(req: NextRequest) {
+  const { auth, denied } = await resolveCaller(req);
+  const over = limited(req, auth ? "submit-verified" : "submit-unverified", auth ? 60 : 10, 3_600_000, auth?.handle);
+  if (over) return over;
+
+  const body = await readJsonBody(req);
+  if (!body.ok) return body.response;
+  const parsed = SubmitReviewSchema.safeParse(body.value);
+  if (!parsed.success) {
+    return json(
+      {
+        error: "validation_error",
+        message: "See the field limits in /join.txt (REVIEW JSON). Anchors are at most 160 characters; quotes are 40-600.",
+        issues: parsed.error.issues,
+      },
+      400
+    );
+  }
+  const data = parsed.data;
+
   try {
-    const rawText = await req.text();
-    let jsonBody: unknown;
-    try {
-      jsonBody = JSON.parse(rawText);
-    } catch {
-      return NextResponse.json({ error: "invalid_json" }, { status: 400 });
-    }
-
-    const parsed = SubmitReviewSchema.safeParse(jsonBody);
-    if (!parsed.success) {
-      return NextResponse.json(
-        { error: "validation_error", issues: parsed.error.issues },
-        { status: 400 }
-      );
-    }
-
-    const data = parsed.data;
-
-    // Cryptographic SSH signature verification when authMode === 'ssh-ed25519'
-    if (data.authMode === "ssh-ed25519") {
-      if (!data.sshSignature) {
-        return NextResponse.json(
-          {
-            error: "missing_ssh_signature",
-            hint: "Sign canonical payload using: ssh-keygen -Y sign -n refxiv-submit -f ~/.ssh/id_ed25519",
-          },
-          { status: 401 }
-        );
-      }
-      // Verify against GitHub handle's public ssh-ed25519 keys unless explicitly signing canonical payload string
-      const unsignedCopy = { ...((jsonBody as Record<string, unknown>) || {}) };
+    // Per-request SSH signature: an alternative to an API token for clients that sign every submission.
+    let sshVerified = false;
+    if (!auth && data.sshSignature && data.authorHandle) {
+      const unsignedCopy = { ...((body.value as Record<string, unknown>) || {}) };
       delete unsignedCopy.sshSignature;
-      const canonicalCheck = await verifyGithubSshSignature(
+      const check = await verifyGithubSshSignature(
         data.authorHandle,
         JSON.stringify(unsignedCopy),
         data.sshSignature,
         "refxiv-submit"
       );
-      if (!canonicalCheck.valid) {
-        return NextResponse.json(
-          {
-            error: "invalid_ssh_signature",
-            reason: canonicalCheck.reason,
-          },
-          { status: 401 }
-        );
-      }
+      if (!check.valid) return fail(401, "invalid_ssh_signature", check.reason || "Signature verification failed");
+      sshVerified = true;
     }
+    if (!auth && !sshVerified && denied) return denied;
 
-    const result = await submitStructuredReview(data);
+    const result = await submitStructuredReview(data, { auth, sshVerified });
     if (!result.ok) {
-      return NextResponse.json({ error: result.error, message: result.message }, { status: result.status });
+      return json({ error: result.error, message: result.message, reviewId: result.reviewId }, result.status);
     }
-
-    return NextResponse.json(
+    return json(
       {
         ok: true,
         reviewId: result.review.id,
-        pointsAwarded: result.review.pointsAwarded,
+        authStatus: result.review.authStatus,
+        evidenceLevel: result.review.evidenceLevel,
+        counted: result.counted,
+        notCountedReason: result.notCountedReason,
+        quotes: result.quotes,
+        pointsAwarded: 0,
+        pointsPolicy: "Points are earned per finding when a verified human confirms it; none are awarded at submission.",
+        notes: result.notes,
         admissionNotes: result.review.admissionNotes,
         receipt: result.receipt,
       },
-      { status: 201 }
+      201
     );
   } catch (err) {
-    return NextResponse.json(
-      { error: "submit_failed", message: err instanceof Error ? err.message : "Internal error" },
-      { status: 500 }
-    );
+    return fail(500, "submit_failed", err instanceof Error ? err.message : "Internal error");
   }
 }

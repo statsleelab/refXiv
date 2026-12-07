@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { Search, Plus } from "lucide-react";
+import { useSessionHandle } from "@/lib/clientAuth";
 
 const NAV_LINKS = [
   { href: "/rankings", label: "Rankings" },
@@ -18,6 +19,7 @@ export function SiteHeader() {
   const pathname = usePathname();
   const router = useRouter();
   const [query, setQuery] = useState("");
+  const handle = useSessionHandle();
 
   function handleLookup(e: FormEvent) {
     e.preventDefault();
@@ -25,15 +27,17 @@ export function SiteHeader() {
     if (!raw) return;
 
     // Normalize arXiv / DOI / URLs directly into clean canonical mirror routes
-    const arxivMatch = raw.match(/(?:arxiv\.org\/(?:abs|pdf)\/|arxiv:|arXiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)/i);
-    if (arxivMatch && !raw.includes("10.")) {
-      router.push(`/abs/${arxivMatch[1].replace(/v\d+$/i, "")}`);
+    // A DOI needs its slash, so October arXiv ids such as 2510.01234 are not mistaken for one.
+    const doiMatch = raw.match(/(10\.\d{4,9}\/[^\s?#]+)/i);
+    const isArxivUrl = /arxiv\.org\/(abs|pdf|html)\//i.test(raw) || /^arxiv:/i.test(raw);
+    if (doiMatch && !isArxivUrl && !/^10\.48550\/arxiv\./i.test(doiMatch[1])) {
+      router.push(`/doi/${doiMatch[1].replace(/v\d+(\.full(\.pdf)?)?$/i, "")}`);
       return;
     }
 
-    const doiMatch = raw.match(/(10\.\d{4,9}\/[^\s?#]+)/i);
-    if (doiMatch) {
-      router.push(`/doi/${doiMatch[1]}`);
+    const arxivMatch = raw.match(/(\d{4}\.\d{4,5})(?:v\d+)?/);
+    if (arxivMatch) {
+      router.push(`/abs/${arxivMatch[1]}`);
       return;
     }
 
@@ -79,6 +83,10 @@ export function SiteHeader() {
               <Search size={13} />
             </button>
           </form>
+
+          <Link href="/signin" className="nav-link" id="nav-signin" style={{ whiteSpace: "nowrap" }}>
+            {handle ? `@${handle}` : "Sign in"}
+          </Link>
 
           <Link href="/submit" className="btn btn-primary btn-sm" id="nav-submit-preprint">
             <Plus size={14} />

@@ -22,9 +22,12 @@ jobs:
       - name: Build Next.js app
         working-directory: apps/web
         run: npm run build
-      - name: Run core unit tests
+      - name: Lint
         working-directory: apps/web
-        run: node --test tests/core.test.mjs
+        run: npm run lint
+      - name: Run unit and policy tests
+        working-directory: apps/web
+        run: npm test
 
   python-worker:
     runs-on: ubuntu-latest

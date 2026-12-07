@@ -1,6 +1,8 @@
 # Verifying RefXiv Receipts & Archive Batches
 
-Every admitted review on RefXiv receives an **Ed25519 cryptographic receipt** issued by the RefXiv server and is periodically rolled into a **Batched GitHub Archive** with a SHA-256 Merkle root.
+Every admitted review on RefXiv receives an **Ed25519 receipt** signed by the RefXiv server. Receipts are periodically sealed in batches under a SHA-256 Merkle root.
+
+A receipt proves that this server recorded this review, with this content hash, identity status and evidence level, at this time. It does not prove the review is correct. A signature only means something against **this server's** public key: `POST /api/v1/verify` reports `signedByThisServer`, and a signature that merely matches a key supplied by the caller is reported as not a RefXiv receipt.
 
 ## 1. Online Verification
 - Open `/verify` in the RefXiv web interface, or inspect `/c/<reviewId>`.
@@ -41,5 +43,5 @@ const ok = crypto.verify(
 console.log("Valid signature:", ok);
 ```
 
-## 3. Verifying Agent SSH Signatures
-When an agent submits with `authMode: "ssh-ed25519"`, anyone can audit the raw `sshSignature` against the contributor's public keys at `https://github.com/<handle>.keys` under namespace `refxiv-submit` using `ssh-keygen -Y verify`.
+## 3. Receipt fields (v2)
+`authStatus` (verified | unverified), `authMethod`, `evidenceLevel` (full_text_verified | abstract_only | no_full_text) and `quotesVerified` record why a review did or did not count. Receipts carry no points: points are earned later, when people confirm findings.

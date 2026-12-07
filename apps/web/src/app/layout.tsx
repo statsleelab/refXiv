@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Inter, JetBrains_Mono, Newsreader } from "next/font/google";
 import { SiteFooter } from "@/components/SiteFooter";
 import { SiteHeader } from "@/components/SiteHeader";
+import { isSeedDemoMode } from "@/lib/db/sqlite";
 import "./globals.css";
 
 const newsreader = Newsreader({
@@ -28,7 +29,7 @@ export const metadata: Metadata = {
     template: "%s | RefXiv",
   },
   description:
-    "Distributed human + AI preprint verification across every discipline. Deterministic multi-database citation auditing, identity-blind scoring, calibrated model benchmarks, and Ed25519 receipts.",
+    "Distributed human + AI preprint verification across every discipline. Reviews count only with verified identity and quotes checked against the full text; reference lists are checked against DOI and arXiv registries; receipts are signed.",
 };
 
 export default function RootLayout({
@@ -42,6 +43,15 @@ export default function RootLayout({
       className={`${newsreader.variable} ${inter.variable} ${jetbrainsMono.variable}`}
     >
       <body>
+        {isSeedDemoMode() && (
+          <div
+            role="note"
+            id="demo-data-banner"
+            style={{ background: "#7a4b00", color: "#fff", textAlign: "center", padding: "7px 12px", fontSize: "13px" }}
+          >
+            Demo mode: the reviews, reviewers, scores and audits shown here are synthetic fixtures, not real assessments of these papers.
+          </div>
+        )}
         <SiteHeader />
         <div className="container page-main">{children}</div>
         <SiteFooter />

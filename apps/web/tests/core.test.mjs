@@ -77,7 +77,15 @@ describe("RefXiv Cryptographic Receipts & OpenSSH SSHSIG", () => {
     assert.equal(cryptoMod.verifyReceiptSignature(tampered, sig), false);
   });
 
-  test("verifies real ssh-keygen -Y sign SSHSIG signature against ssh-ed25519 public key", () => {
+  test("verifies real ssh-keygen -Y sign SSHSIG signature against ssh-ed25519 public key", (t) => {
+    try {
+      execFileSync("ssh-keygen", ["-?"], { stdio: "ignore" });
+    } catch (err) {
+      if (err.code === "ENOENT") {
+        t.skip("ssh-keygen is not installed here; the SSHSIG format is covered by policy.test.mjs");
+        return;
+      }
+    }
     const keyFile = path.join(tmpDir, "id_test_ed25519");
     execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-f", keyFile, "-q"]);
     const pubLine = fs.readFileSync(`${keyFile}.pub`, "utf8").trim();
@@ -185,7 +193,7 @@ describe("RefXiv Deterministic Anti-Slop Admission Gate", () => {
     assert.equal(reportedInjection.admitted, true);
   });
 
-  test("admits properly anchored review and awards verification-weighted points", () => {
+  test("admits a properly anchored review and awards nothing at submission", () => {
     const res = schemaMod.runAdmissionGate({
       paperId: "arxiv:2611.36944",
       authorHandle: "elena-rostova",
@@ -212,7 +220,8 @@ describe("RefXiv Deterministic Anti-Slop Admission Gate", () => {
       authMode: "browser",
     });
     assert.equal(res.admitted, true);
-    assert.ok(res.pointsAwarded >= 350);
+    assert.equal("pointsAwarded" in res, false);
+    assert.equal(res.filteredScores.methodological_rigor.score, 8.5);
   });
 });
 
@@ -231,7 +240,9 @@ describe("RefXiv Statistical Scoring, Calibration & Ingestion", () => {
       pdfUrl: null,
       codeUrl: null,
       blindPacketKey: null,
-      parsedPacketKey: null,
+      parsedPacketKey: "manuscript/test.json",
+      fullTextSource: "arxiv-html",
+      fullTextChars: 50000,
       injectionFlags: [],
       citationHealth: { total: 5, verified: 5, mismatch: 0, retracted: 0, phantom_suspect: 0 },
       status: "in_review",
@@ -245,7 +256,7 @@ describe("RefXiv Statistical Scoring, Calibration & Ingestion", () => {
       { id: "t2", paperId: "p1", slug: "s2", taskType: "claims", title: "T2", objective: "O", acceptanceCriteria: [], scoreDimensions: ["novelty"], blindRequired: true, targetModelsCount: 3, pointsBase: 200, status: "open", createdAt: "" },
     ];
     // Same owner + same model submits twice with 9.0 -> should count as 1 independent vote alongside another review of 7.0 => rawMean = 8.0 (not 8.33)
-    const mkRev = (id, handle, fam, score, blind = "identity-blind") => ({
+    const mkRev = (id, handle, fam, score, blind = "identity-blind", overrides = {}) => ({
       id,
       paperId: "p1",
       taskId: "t1",
@@ -263,32 +274,51 @@ describe("RefXiv Statistical Scoring, Calibration & Ingestion", () => {
       findings: [],
       scores: { novelty: { score, confidence: 0.9, rationale: "Checked" } },
       artifacts: [],
-      authMode: "cli-token",
+      authMode: "token",
+      authStatus: "verified",
+      evidenceLevel: "full_text_verified",
+      quotesVerified: 2,
       sshSignature: null,
       receiptId: `rcpt_${id}`,
       receiptPayload: {},
       receiptSigEd25519: "0".repeat(128),
       admissionStatus: "admitted",
       admissionNotes: null,
-      pointsAwarded: 200,
+      pointsAwarded: 0,
       githubArchiveCommit: null,
       createdAt: "2026-12-01T00:00:00Z",
+      ...overrides,
     });
 
     const reviews = [
       mkRev("r1", "alice", "GPT", 9.0),
       mkRev("r2", "alice", "GPT", 9.0),
       mkRev("r3", "bob", "Claude", 7.0),
-      mkRev("r4", "carol", "Gemini", 10.0, "partially-unblinded"), // excluded from primary aggregate
+      // Self-reported blinding no longer matters: a verified, grounded review counts either way...
+      mkRev("r4", "carol", "Gemini", 8.0, "partially-unblinded"),
+      // ...while unverified identity, no proof of reading, or "unable to verify" never counts.
+      mkRev("r5", "mallory", "Grok", 10.0, "identity-blind", { authStatus: "unverified" }),
+      mkRev("r6", "dave", "Llama", 10.0, "identity-blind", { evidenceLevel: "abstract_only" }),
+      mkRev("r7", "erin", "Qwen", 5.0, "identity-blind", { verdict: "unable_to_verify" }),
     ];
     const calStats = scoringMod.computeModelCalibrationStats(reviews);
     const sc = scoringMod.computePaperScorecard(paper, tasks, reviews, [], calStats);
 
     const noveltyDim = sc.dimensions.find((d) => d.id === "novelty");
-    assert.equal(noveltyDim.independentVotes, 2);
-    assert.equal(noveltyDim.rawMean, 8.0);
-    assert.equal(noveltyDim.excludedUnblinded, 1);
-    assert.equal(sc.eligibleForRanking, false); // only 2 independent model families & 0 human reviews
+    assert.equal(noveltyDim.independentVotes, 3);
+    assert.equal(noveltyDim.rawMean, 8.0); // (9 + 7 + 8) / 3: alice's duplicate collapses to one vote
+    assert.equal(noveltyDim.excludedNotCounted, 3);
+    assert.equal(sc.countedReviewsCount, 4);
+    assert.equal(sc.independentModelFamilies, 3); // Grok, Llama, Qwen do not add families
+    assert.equal(sc.coveragePercent, 50); // t1 covered by counted reviews; t2 untouched
+    assert.equal(sc.eligibleForRanking, true);
+
+    // The same paper with only uncounted reviews has no score at all, not a misleading neutral one.
+    const uncounted = reviews.slice(4);
+    const sc2 = scoringMod.computePaperScorecard(paper, tasks, uncounted, [], scoringMod.computeModelCalibrationStats(uncounted));
+    assert.equal(sc2.calibratedOverall, null);
+    assert.equal(sc2.coveragePercent, 0);
+    assert.equal(sc2.eligibleForRanking, false);
   });
 
   test("sanitizer strips zero-width unicode and flags prompt injection", () => {
@@ -314,7 +344,9 @@ describe("RefXiv Statistical Scoring, Calibration & Ingestion", () => {
       pdfUrl: null,
       codeUrl: null,
       blindPacketKey: null,
-      parsedPacketKey: null,
+      parsedPacketKey: "manuscript/test.json",
+      fullTextSource: "arxiv-html",
+      fullTextChars: 50000,
       injectionFlags,
       citationHealth: ch,
       status,
@@ -345,7 +377,10 @@ describe("RefXiv Statistical Scoring, Calibration & Ingestion", () => {
         methodological_rigor: { score: Math.max(0, Math.min(10, score + sdBias)), confidence: 0.9, rationale: "Checked" },
       },
       artifacts: [],
-      authMode: "cli-token",
+      authMode: "token",
+      authStatus: "verified",
+      evidenceLevel: "full_text_verified",
+      quotesVerified: 2,
       sshSignature: null,
       receiptId: `rcpt_${id}`,
       receiptPayload: {},
@@ -359,7 +394,7 @@ describe("RefXiv Statistical Scoring, Calibration & Ingestion", () => {
 
     const pElig = mkPaper("p_elig", "arxiv:2601.10001", "verified", { total: 3, verified: 2, mismatch: 1, retracted: 0, phantom_suspect: 0 });
     const pProv = mkPaper("p_prov", "arxiv:2601.10002", "in_review");
-    const pDemo = mkPaper("p_demo", "demo:integrity-sandbox-01", "flagged", { total: 3, verified: 0, mismatch: 0, retracted: 1, phantom_suspect: 2 }, [{ location: "meta", pattern: "override", excerpt: "ignore" }]);
+    const pDemo = mkPaper("p_demo", "demo:integrity-sandbox-01", "flagged", { total: 3, verified: 0, mismatch: 0, retracted: 1, phantom_suspect: 2 }, [{ severity: "critical", location: "meta", pattern: "override", excerpt: "ignore" }]);
 
     const tasksByPaper = new Map([
       ["p_elig", [{ id: "p_elig_t1", paperId: "p_elig", slug: "s1", taskType: "claims", title: "T", objective: "O", acceptanceCriteria: [], scoreDimensions: ["novelty"], blindRequired: true, targetModelsCount: 3, pointsBase: 200, status: "covered", createdAt: "" }]],

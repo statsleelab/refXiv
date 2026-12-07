@@ -1,10 +1,28 @@
 import type { Metadata } from "next";
 import { getPaperDetail } from "@/lib/db";
-import { normalizePreprintIdentifier } from "@/lib/ingest";
+import { canonicalIdCandidates, normalizePreprintIdentifier, type ParsedIdentifier } from "@/lib/ingest";
+import { notFound } from "next/navigation";
 import { NotIndexedMirrorClient } from "@/components/NotIndexedMirrorClient";
 import { PaperWorkspaceClient } from "@/components/PaperWorkspaceClient";
 
 export const dynamic = "force-dynamic";
+
+function parse(raw: string): ParsedIdentifier | null {
+  try {
+    return normalizePreprintIdentifier(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** bioRxiv and medRxiv share DOI prefixes, so a DOI may be stored under either server's id. */
+async function lookup(parsed: ParsedIdentifier) {
+  for (const candidate of [...canonicalIdCandidates(parsed), ...(parsed.doi ? [`doi:${parsed.doi}`] : [])]) {
+    const detail = await getPaperDetail(candidate);
+    if (detail) return detail;
+  }
+  return null;
+}
 
 export async function generateMetadata({
   params,
@@ -13,12 +31,8 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const { doi } = await params;
   const raw = doi.map((s) => decodeURIComponent(s)).join("/");
-  const normalized = normalizePreprintIdentifier(raw);
-  const detail =
-    (await getPaperDetail(normalized.canonicalId)) ||
-    (await getPaperDetail(`biorxiv:${raw}`)) ||
-    (await getPaperDetail(`medrxiv:${raw}`)) ||
-    (await getPaperDetail(`doi:${raw}`));
+  const normalized = parse(raw);
+  const detail = normalized ? await lookup(normalized) : null;
 
   return {
     title: detail ? detail.paper.title : `DOI ${raw} — Live Mirror`,
@@ -32,13 +46,10 @@ export default async function DoiMirrorPage({
 }) {
   const { doi } = await params;
   const raw = doi.map((s) => decodeURIComponent(s)).join("/");
-  const normalized = normalizePreprintIdentifier(raw);
+  const normalized = parse(raw);
+  if (!normalized) notFound();
 
-  const detail =
-    (await getPaperDetail(normalized.canonicalId)) ||
-    (await getPaperDetail(`biorxiv:${raw}`)) ||
-    (await getPaperDetail(`medrxiv:${raw}`)) ||
-    (await getPaperDetail(`doi:${raw}`));
+  const detail = await lookup(normalized);
 
   if (!detail) {
     return (

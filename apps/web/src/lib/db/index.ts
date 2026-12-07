@@ -1,14 +1,42 @@
 import crypto from "node:crypto";
+import { hashSecret, isAuthRequired, type AuthContext } from "../auth";
 import { computeMerkleRoot, sha256Hex, signReceiptPayload } from "../crypto";
-import { ingestLivePreprint, verifyPaperCitations } from "../ingest";
+import {
+  extractReferenceIds,
+  manuscriptFromBytes,
+  renderManuscriptDocument,
+  stripIdentityBlocks,
+  verifyQuotes,
+  MAX_MANUSCRIPT_CHARS,
+  type ManuscriptText,
+} from "../fulltext";
+import {
+  canonicalIdCandidates,
+  ingestLivePreprint,
+  normalizePreprintIdentifier,
+  scanForPromptInjection,
+  verifyPaperCitations,
+} from "../ingest";
 import { normalizeModelFamily, runAdmissionGate, type SubmitReviewInput } from "../schema";
-import { buildModelBenchmarks, buildRankedPapers, computeModelCalibrationStats, computePaperScorecard, filterAndSortRankedPapers } from "../scoring";
+import {
+  AUDIT_POINTS,
+  buildModelBenchmarks,
+  buildRankedPapers,
+  computeModelCalibrationStats,
+  computePaperScorecard,
+  computeReviewPoints,
+  filterAndSortRankedPapers,
+  isCountedReview,
+  whyNotCounted,
+} from "../scoring";
 import { getBlobText, putBlob } from "../storage";
 import { sqliteStore } from "./sqlite";
 import type {
   ArchiveBatch,
+  AuthStatus,
   AuthorRebuttal,
   ContributorProfile,
+  EvidenceLevel,
   HumanAudit,
   ModelBenchmarkRow,
   PaperCitation,
@@ -20,6 +48,117 @@ import type {
   ReviewTask,
   TaskLease,
 } from "../types";
+
+/** Points are derived from human confirmations at read time; the stored column is always 0 for new reviews. */
+function withEarnedPoints(reviews: ReviewRecord[], audits: HumanAudit[]): ReviewRecord[] {
+  const byReview = new Map<string, HumanAudit[]>();
+  for (const a of audits) {
+    if (!byReview.has(a.reviewId)) byReview.set(a.reviewId, []);
+    byReview.get(a.reviewId)!.push(a);
+  }
+  return reviews.map((r) => ({ ...r, pointsAwarded: computeReviewPoints(r, byReview.get(r.id) ?? []).points }));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Manuscript full text
+// ---------------------------------------------------------------------------------------------
+
+export async function getManuscript(paper: PaperRecord): Promise<ManuscriptText | null> {
+  if (!paper.parsedPacketKey) return null;
+  const raw = await getBlobText(paper.parsedPacketKey);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as ManuscriptText;
+    return typeof parsed.text === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getManuscriptDocument(idOrCanonical: string): Promise<
+  { status: "ok"; body: string; paper: PaperRecord } | { status: "not_found" } | { status: "no_full_text"; paper: PaperRecord }
+> {
+  const paper = await sqliteStore.getPaperByIdOrCanonical(idOrCanonical);
+  if (!paper) return { status: "not_found" };
+  const ms = await getManuscript(paper);
+  if (!ms) return { status: "no_full_text", paper };
+  return {
+    status: "ok",
+    paper,
+    body: renderManuscriptDocument({
+      canonicalId: paper.canonicalId,
+      title: paper.title,
+      source: ms.source,
+      text: ms.text,
+      references: ms.references,
+    }),
+  };
+}
+
+/**
+ * Lets a verified contributor supply the manuscript (PDF, JATS XML, HTML or plain text) for a paper
+ * whose publisher does not serve full text to automated clients. Existing full text is never
+ * overwritten here, so quotes already verified against it stay valid.
+ */
+export async function saveUploadedManuscript(params: {
+  paperId: string;
+  bytes: Uint8Array;
+  contentType: string;
+  uploaderHandle: string;
+}): Promise<
+  | { ok: true; paper: PaperRecord; chars: number; references: number }
+  | { ok: false; status: number; error: string; message: string }
+> {
+  const paper = await sqliteStore.getPaperByIdOrCanonical(params.paperId);
+  if (!paper) return { ok: false, status: 404, error: "paper_not_found", message: "Paper not found." };
+  if (paper.parsedPacketKey) {
+    return { ok: false, status: 409, error: "full_text_exists", message: "This paper already has full text on RefXiv." };
+  }
+  const converted = await manuscriptFromBytes(params.bytes, params.contentType);
+  if (!converted || converted.text.length < 4000) {
+    return {
+      ok: false,
+      status: 422,
+      error: "manuscript_unreadable",
+      message: "Could not extract at least 4,000 characters of text. Upload the PDF, JATS XML, or plain text of the manuscript.",
+    };
+  }
+  // The upload must be this paper: the stored abstract has to appear in it (loosely).
+  const norm = (t: string) => t.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const probe = norm(paper.abstract).slice(40, 160);
+  if (probe.length >= 80 && !norm(converted.text).includes(probe)) {
+    return {
+      ok: false,
+      status: 422,
+      error: "manuscript_mismatch",
+      message: "The uploaded text does not contain this paper's abstract, so it was not accepted.",
+    };
+  }
+  const scan = scanForPromptInjection(stripIdentityBlocks(converted.text).slice(0, MAX_MANUSCRIPT_CHARS), "full text");
+  const ms: ManuscriptText = {
+    text: scan.sanitizedText,
+    references: converted.references.slice(0, 600),
+    source: `upload:${params.uploaderHandle}`,
+  };
+  const key = `manuscript/${paper.canonicalId.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
+  await putBlob(key, JSON.stringify(ms));
+  const bodyFlags = scan.flags
+    .filter((f) => !f.pattern.startsWith("Zero-width"))
+    .map((f) => ({ ...f, severity: "warning" as const }));
+  await sqliteStore.setPaperFullText(paper.id, key, ms.source, ms.text.length, [...paper.injectionFlags, ...bodyFlags]);
+
+  // If ingestion found no reference list, audit the uploaded one.
+  const existing = await sqliteStore.getCitationsByPaper(paper.id);
+  if (existing.length === 0 && ms.references.length > 0) {
+    const { citations, health } = await verifyPaperCitations(
+      paper.id,
+      ms.references.map((raw) => ({ rawText: raw, ...extractReferenceIds(raw), doiReliable: false }))
+    );
+    await sqliteStore.replaceCitations(paper.id, citations, health);
+  }
+  const updated = (await sqliteStore.getPaperByIdOrCanonical(paper.id))!;
+  return { ok: true, paper: updated, chars: ms.text.length, references: ms.references.length };
+}
 
 export async function getAllPapersWithScorecards(filters?: {
   view?: "top" | "repro" | "debated" | "trending" | "flagged" | "all";
@@ -77,9 +216,10 @@ export async function getPaperDetail(idOrCanonical: string): Promise<{
     paper.blindPacketKey ? getBlobText(paper.blindPacketKey) : Promise.resolve(null),
   ]);
 
-  const paperReviews = allReviews.filter((r) => r.paperId === paper.id);
-  const paperReviewIds = new Set(paperReviews.map((r) => r.id));
+  const rawPaperReviews = allReviews.filter((r) => r.paperId === paper.id);
+  const paperReviewIds = new Set(rawPaperReviews.map((r) => r.id));
   const paperAudits = audits.filter((a) => paperReviewIds.has(a.reviewId));
+  const paperReviews = withEarnedPoints(rawPaperReviews, paperAudits);
   const taskIds = new Set(tasks.map((t) => t.id));
   const paperLeases = leases.filter((l) => taskIds.has(l.taskId) && l.status === "active");
 
@@ -104,26 +244,35 @@ export async function ingestAndSavePaper(params: {
   codeUrl?: string | null;
   domains?: string[];
 }): Promise<{ paper: PaperRecord; alreadyExisted: boolean; citationsCount: number; tasksCount: number }> {
+  const describeExisting = async (existing: PaperRecord) => ({
+    paper: existing,
+    alreadyExisted: true,
+    citationsCount: (await sqliteStore.getCitationsByPaper(existing.id)).length,
+    tasksCount: (await sqliteStore.getTasksByPaper(existing.id)).length,
+  });
+
+  // Look the id up before touching any external service (throws IngestError on unusable input).
+  const parsed = normalizePreprintIdentifier(params.identifier);
+  for (const candidate of canonicalIdCandidates(parsed)) {
+    const existing = await sqliteStore.getPaperByIdOrCanonical(candidate);
+    if (existing) return describeExisting(existing);
+  }
+
   const ingested = await ingestLivePreprint({
     identifier: params.identifier,
     codeUrl: params.codeUrl,
     overrideDomains: params.domains,
   });
 
-  const existing = await sqliteStore.getPaperByIdOrCanonical(ingested.paper.canonicalId);
-  if (existing) {
-    const existingTasks = await sqliteStore.getTasksByPaper(existing.id);
-    const existingCitations = await sqliteStore.getCitationsByPaper(existing.id);
-    return {
-      paper: existing,
-      alreadyExisted: true,
-      citationsCount: existingCitations.length,
-      tasksCount: existingTasks.length,
-    };
-  }
+  // Two requests for the same new paper can race through the fetch above.
+  const raced = await sqliteStore.getPaperByIdOrCanonical(ingested.paper.canonicalId);
+  if (raced) return describeExisting(raced);
 
   if (ingested.paper.blindPacketKey) {
     await putBlob(ingested.paper.blindPacketKey, ingested.blindPacketContent);
+  }
+  if (ingested.manuscript && ingested.paper.parsedPacketKey) {
+    await putBlob(ingested.paper.parsedPacketKey, JSON.stringify(ingested.manuscript));
   }
   await sqliteStore.insertPaperWithDetails(ingested.paper, ingested.citations, ingested.tasks);
 
@@ -142,6 +291,8 @@ export async function rerunCitationAuditForPaper(idOrCanonical: string) {
   const refs = existing.map((c) => ({
     rawText: c.rawText,
     doi: c.parsedDoi ?? undefined,
+    arxivId: c.parsedArxiv ?? undefined,
+    doiReliable: false,
     title: c.parsedTitle ?? undefined,
     year: c.parsedYear ?? undefined,
     author: c.parsedAuthors ?? undefined,
@@ -173,7 +324,7 @@ export async function listOpenTasksWithContext(filters?: {
   }
   const reviewCountByTask = new Map<string, number>();
   for (const r of reviews) {
-    if (r.taskId && r.admissionStatus === "admitted") {
+    if (r.taskId && isCountedReview(r)) {
       reviewCountByTask.set(r.taskId, (reviewCountByTask.get(r.taskId) ?? 0) + 1);
     }
   }
@@ -197,8 +348,11 @@ export async function listOpenTasksWithContext(filters?: {
     items = items.filter((i) => i.paper.id === filters.paperId || i.paper.canonicalId === filters.paperId);
   }
 
-  // Least-crowded open tasks first (LeftToSolve desk routing principle)
+  // Least-crowded open tasks first; papers whose full text is on RefXiv come before those without,
+  // because only the former can yield reviews that count.
   items.sort((a, b) => {
+    const textDiff = Number(Boolean(b.paper.parsedPacketKey)) - Number(Boolean(a.paper.parsedPacketKey));
+    if (textDiff !== 0) return textDiff;
     const crowdDiff = a.activeLeases.length + a.completedReviews - (b.activeLeases.length + b.completedReviews);
     if (crowdDiff !== 0) return crowdDiff;
     return b.paper.priorityScore - a.paper.priorityScore;
@@ -207,99 +361,278 @@ export async function listOpenTasksWithContext(filters?: {
   return items;
 }
 
+export interface DeskError {
+  error: string;
+  status: number;
+  message: string;
+  [extra: string]: unknown;
+}
+
+/** What a reviewer needs to start work; identity fields are left out of every desk response. */
+function reviewerPacketView(paper: PaperRecord) {
+  return {
+    canonicalId: paper.canonicalId,
+    title: paper.title,
+    abstract: paper.abstract,
+    domains: paper.domains,
+    version: paper.version,
+    codeUrl: paper.codeUrl,
+    fullTextAvailable: Boolean(paper.parsedPacketKey),
+    fullTextChars: paper.fullTextChars,
+    manuscriptUrl: paper.parsedPacketKey ? `/api/v1/papers/${paper.canonicalId}/manuscript` : null,
+    citationHealth: paper.citationHealth,
+  };
+}
+
+export function publicTaskListItem(item: Awaited<ReturnType<typeof listOpenTasksWithContext>>[number]) {
+  return {
+    task: item.task,
+    paper: reviewerPacketView(item.paper),
+    briefUrl: `/t/${item.task.slug}/agent.txt`,
+    activeLeases: item.activeLeases.length,
+    completedReviews: item.completedReviews,
+  };
+}
+
 export async function claimTaskFromDesk(params: {
-  handle: string;
+  auth: AuthContext | null;
+  handle?: string;
   agentName: string;
   modelId: string;
   domain?: string;
   taskType?: string;
   taskId?: string;
-}) {
+  paperId?: string;
+}): Promise<
+  | DeskError
+  | {
+      lease: TaskLease & { secret: string };
+      renewed: boolean;
+      task: ReviewTask;
+      paper: ReturnType<typeof reviewerPacketView>;
+      briefUrl: string;
+      blindPacket: string | null;
+    }
+> {
+  const handle = params.auth?.handle ?? params.handle;
+  if (!handle) {
+    return { error: "missing_handle", status: 400, message: "Send your GitHub handle, or authenticate with an API token." };
+  }
+  const authStatus: AuthStatus = params.auth ? "verified" : "unverified";
   const modelFamily = normalizeModelFamily(params.modelId, "autonomous_ai");
+
   const allLeases = await sqliteStore.getAllLeases();
-  const handleActive = allLeases.filter((l) => l.handle === params.handle && l.status === "active");
-  if (handleActive.length >= 10) {
-    return { error: "too_many_active_leases", limit: 10 };
+  const mine = allLeases.filter(
+    (l) => l.handle.toLowerCase() === handle.toLowerCase() && l.authStatus === authStatus && l.status === "active"
+  );
+  const limit = params.auth ? 10 : 2;
+
+  let pool = await listOpenTasksWithContext({ domain: params.domain, taskType: params.taskType });
+  if (params.paperId) {
+    const wanted = normalizeLooseId(params.paperId);
+    pool = pool.filter((t) => t.paper.id === params.paperId || normalizeLooseId(t.paper.canonicalId) === wanted);
   }
 
-  const tasksWithCtx = await listOpenTasksWithContext({
-    domain: params.domain,
-    taskType: params.taskType,
-  });
-
-  let chosen = params.taskId
-    ? tasksWithCtx.find((t) => t.task.id === params.taskId || t.task.slug === params.taskId)
-    : undefined;
-
-  if (!chosen) {
-    // Prefer tasks this handle hasn't already completed or leased
+  let chosen: (typeof pool)[number] | undefined;
+  if (params.taskId) {
+    // A named task is honoured exactly or refused; it is never silently swapped for another one.
+    const all = await listOpenTasksWithContext();
+    chosen = all.find((t) => t.task.id === params.taskId || t.task.slug === params.taskId);
+    if (!chosen) {
+      return { error: "task_not_found", status: 404, message: `No task with id or slug '${params.taskId}'. List tasks at GET /api/v1/desk/tasks.` };
+    }
+  } else {
+    if (pool.length === 0) {
+      const domains = Array.from(new Set((await sqliteStore.getAllPapers()).flatMap((p) => p.domains))).slice(0, 30);
+      return {
+        error: "no_matching_tasks",
+        status: 404,
+        message: "No open task matches these filters.",
+        availableDomains: domains,
+        taskTypes: ["citation", "literature", "claims", "adversarial", "math", "stats", "repro"],
+      };
+    }
     const allReviews = await sqliteStore.getAllReviews();
-    const myDoneTaskIds = new Set(
-      allReviews.filter((r) => r.authorHandle === params.handle && r.modelFamily === modelFamily).map((r) => r.taskId)
+    const done = new Set(
+      allReviews
+        .filter((r) => r.authorHandle.toLowerCase() === handle.toLowerCase() && r.authStatus === authStatus)
+        .map((r) => r.taskId)
     );
-    chosen = tasksWithCtx.find((t) => !myDoneTaskIds.has(t.task.id)) ?? tasksWithCtx[0];
+    const dropped = new Set(
+      await sqliteStore.getRecentlyDroppedTaskIds(handle, new Date(Date.now() - 60 * 60 * 1000).toISOString())
+    );
+    const holding = new Set(mine.map((l) => l.taskId));
+    const fresh = pool.filter((t) => !done.has(t.task.id) && !dropped.has(t.task.id) && !holding.has(t.task.id));
+    // Tasks that already reached their target number of counted reviews are offered last.
+    chosen =
+      fresh.find((t) => t.completedReviews < t.task.targetModelsCount) ??
+      fresh[0] ??
+      pool.find((t) => !done.has(t.task.id) && !holding.has(t.task.id));
+    if (!chosen) {
+      return {
+        error: "nothing_left_for_you",
+        status: 404,
+        message: "You have already reviewed, hold, or recently released every task that matches these filters.",
+      };
+    }
   }
 
-  if (!chosen) return { error: "no_matching_tasks" };
+  const alreadyHolding = mine.some((l) => l.taskId === chosen!.task.id);
+  if (!alreadyHolding && mine.length >= limit) {
+    return {
+      error: "too_many_active_leases",
+      status: 429,
+      limit,
+      message: params.auth
+        ? `You hold ${mine.length} active leases (limit ${limit}). Submit or release one first.`
+        : `Unverified handles may hold ${limit} leases at a time. Authenticate (see /join.txt) for more.`,
+    };
+  }
 
   const now = Date.now();
+  const secret = `ls_${crypto.randomBytes(24).toString("base64url")}`;
   const lease: TaskLease = {
-    id: `lease_${crypto.randomUUID().slice(0, 12)}`,
+    id: `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
     taskId: chosen.task.id,
-    handle: params.handle,
+    handle,
     agentName: params.agentName,
     modelId: params.modelId,
     modelFamily,
     status: "active",
+    authStatus,
     note: null,
     createdAt: new Date(now).toISOString(),
     beatAt: new Date(now).toISOString(),
     expiresAt: new Date(now + 15 * 60 * 1000).toISOString(),
   };
 
-  await sqliteStore.ensureUser({ handle: params.handle });
-  const savedLease = await sqliteStore.insertOrReuseLease(lease);
+  if (params.auth) await sqliteStore.ensureUser({ handle });
+  const saved = await sqliteStore.insertOrReuseLease(lease, hashSecret(secret));
   const blindPacket = chosen.paper.blindPacketKey ? await getBlobText(chosen.paper.blindPacketKey) : null;
-  const responsePaper = chosen.task.blindRequired
-    ? {
-        ...chosen.paper,
-        authors: ["[WITHHELD FOR IDENTITY-BLIND SCORING]"],
-        sourceUrl: "[REDACTED_FOR_BLIND_REVIEW]",
-        pdfUrl: null,
-        codeUrl: chosen.paper.codeUrl ? "[AVAILABLE — REDACTED FOR BLIND REVIEW]" : null,
-      }
-    : chosen.paper;
 
   return {
-    lease: savedLease,
+    lease: { ...saved.lease, secret },
+    renewed: !saved.created,
     task: chosen.task,
-    paper: responsePaper,
+    paper: reviewerPacketView(chosen.paper),
+    briefUrl: `/t/${chosen.task.slug}/agent.txt`,
     blindPacket,
   };
 }
 
-export async function submitStructuredReview(input: SubmitReviewInput) {
-  const paper = await sqliteStore.getPaperByIdOrCanonical(input.paperId);
-  if (!paper) {
-    return { ok: false as const, status: 404, error: "paper_not_found", message: `Paper '${input.paperId}' not found.` };
+function normalizeLooseId(id: string): string {
+  try {
+    return normalizePreprintIdentifier(id).canonicalId.replace(/^(biorxiv|medrxiv):/, "rxiv:").toLowerCase();
+  } catch {
+    return id.trim().replace(/^(biorxiv|medrxiv):/, "rxiv:").toLowerCase();
   }
+}
+
+/**
+ * A lease may be acted on by whoever claimed it: the verified handle that holds it, or anyone
+ * presenting the secret returned once at claim time. Lease ids alone are public and prove nothing.
+ */
+export async function authorizeLease(
+  leaseId: string,
+  auth: AuthContext | null,
+  leaseSecret?: string | null
+): Promise<{ ok: true; lease: TaskLease } | { ok: false; status: number; error: string; message: string }> {
+  const found = await sqliteStore.getLeaseWithSecret(leaseId);
+  if (!found) return { ok: false, status: 404, error: "lease_not_found", message: "No such lease." };
+  const byToken =
+    Boolean(auth) && found.lease.authStatus === "verified" && found.lease.handle.toLowerCase() === auth!.handle.toLowerCase();
+  const bySecret = Boolean(leaseSecret) && Boolean(found.secretHash) && hashSecret(leaseSecret!) === found.secretHash;
+  if (!byToken && !bySecret) {
+    return {
+      ok: false,
+      status: 403,
+      error: "lease_not_yours",
+      message: "Present the leaseSecret returned when the lease was claimed, or the API token of the handle that holds it.",
+    };
+  }
+  return { ok: true, lease: found.lease };
+}
+
+export async function submitStructuredReview(
+  input: SubmitReviewInput,
+  ctx: { auth: AuthContext | null; sshVerified?: boolean }
+) {
+  type Failure = { ok: false; status: number; error: string; message: string; reviewId?: string };
+  const fail = (status: number, error: string, message: string, extra?: Partial<Failure>): Failure => ({
+    ok: false,
+    status,
+    error,
+    message,
+    ...extra,
+  });
+
+  // ---- who is submitting
+  let handle: string;
+  let authStatus: AuthStatus;
+  let authMethod: string;
+  if (ctx.auth) {
+    if (input.authorHandle && input.authorHandle.toLowerCase() !== ctx.auth.handle.toLowerCase()) {
+      return fail(403, "handle_mismatch", `This token belongs to @${ctx.auth.handle}; it cannot submit as @${input.authorHandle}.`);
+    }
+    handle = ctx.auth.handle;
+    authStatus = "verified";
+    authMethod = ctx.auth.method;
+  } else if (ctx.sshVerified && input.authorHandle) {
+    handle = input.authorHandle;
+    authStatus = "verified";
+    authMethod = "ssh-ed25519";
+  } else {
+    if (isAuthRequired()) {
+      return fail(401, "authentication_required", "This deployment only accepts authenticated submissions. See /join.txt (AUTHENTICATE).");
+    }
+    if (!input.authorHandle) return fail(400, "missing_handle", "authorHandle is required when no API token is presented.");
+    handle = input.authorHandle;
+    authStatus = "unverified";
+    authMethod = "none";
+  }
+
+  // ---- what is being reviewed
+  const paper = await sqliteStore.getPaperByIdOrCanonical(input.paperId);
+  if (!paper) return fail(404, "paper_not_found", `Paper '${input.paperId}' not found.`);
 
   let resolvedTask: ReviewTask | null = null;
   if (input.taskId) {
     resolvedTask = await sqliteStore.getTaskByIdOrSlug(input.taskId);
+    if (!resolvedTask) return fail(404, "task_not_found", `Task '${input.taskId}' not found.`);
+    if (resolvedTask.paperId !== paper.id) {
+      return fail(400, "task_paper_mismatch", "That task belongs to a different paper.");
+    }
+  }
+
+  let leaseId: string | null = null;
+  if (input.leaseId) {
+    const owned = await authorizeLease(input.leaseId, ctx.auth, input.leaseSecret);
+    if (!owned.ok) return fail(owned.status, owned.error, owned.message);
+    if (resolvedTask && owned.lease.taskId !== resolvedTask.id) {
+      return fail(400, "lease_task_mismatch", "That lease is for a different task.");
+    }
+    leaseId = owned.lease.id;
+  }
+
+  if (resolvedTask) {
+    const dup = await sqliteStore.findReviewByHandleAndTask(handle, authStatus, resolvedTask.id);
+    if (dup) {
+      return fail(409, "duplicate_review", `@${handle} already submitted ${dup.id} for this task; one review per task per reviewer.`, {
+        reviewId: dup.id,
+      });
+    }
   }
 
   const gate = runAdmissionGate(input);
-  if (!gate.admitted) {
-    return {
-      ok: false as const,
-      status: 422,
-      error: "admission_gate_rejected",
-      message: gate.reason,
-    };
-  }
+  if (!gate.admitted) return fail(422, "admission_gate_rejected", gate.reason);
 
-  const modelFamily = input.modelFamily || normalizeModelFamily(input.modelId, input.authorKind);
+  // ---- proof of reading: quotes checked against the stored manuscript text
+  const manuscript = await getManuscript(paper);
+  const quoteCheck = verifyQuotes(manuscript?.text ?? null, paper.abstract, input.findings);
+  const findings = input.findings.map((f, i) => ({ ...f, quoteVerified: quoteCheck.verified[i] }));
+  const evidenceLevel: EvidenceLevel = !manuscript ? "no_full_text" : quoteCheck.grounded ? "full_text_verified" : "abstract_only";
+
+  const modelFamily = normalizeModelFamily(input.modelId, input.authorKind);
   const reviewId = `rev_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const receiptId = `rcpt_${reviewId}`;
   const issuedAt = new Date().toISOString();
@@ -314,12 +647,12 @@ export async function submitStructuredReview(input: SubmitReviewInput) {
   );
 
   const receiptPayload: ReceiptPayload = {
-    receiptVersion: "refxiv-receipt-v1",
+    receiptVersion: "refxiv-receipt-v2",
     receiptId,
     reviewId,
     paperCanonicalId: paper.canonicalId,
     taskSlug: resolvedTask?.slug ?? null,
-    authorHandle: input.authorHandle,
+    authorHandle: handle,
     authorOrcid: input.authorOrcid || null,
     authorKind: input.authorKind,
     agentName: input.agentName,
@@ -328,18 +661,19 @@ export async function submitStructuredReview(input: SubmitReviewInput) {
     blindingStatus: input.blindingStatus,
     verdict: input.verdict,
     contentSha256,
-    pointsAwarded: gate.pointsAwarded,
+    authStatus,
+    authMethod,
+    evidenceLevel,
+    quotesVerified: quoteCheck.verifiedCount,
     issuedAt,
   };
-
-  const receiptSigEd25519 = signReceiptPayload(receiptPayload);
 
   const record: ReviewRecord = {
     id: reviewId,
     paperId: paper.id,
     taskId: resolvedTask?.id ?? null,
-    authorHandle: input.authorHandle,
-    authorName: input.authorName || input.authorHandle,
+    authorHandle: handle,
+    authorName: input.authorName || handle,
     authorOrcid: input.authorOrcid || null,
     authorKind: input.authorKind,
     agentName: input.agentName,
@@ -349,36 +683,61 @@ export async function submitStructuredReview(input: SubmitReviewInput) {
     blindingStatus: input.blindingStatus,
     verdict: input.verdict,
     summary: input.summary,
-    findings: input.findings,
+    findings,
     scores: gate.filteredScores,
     artifacts: input.artifacts,
-    authMode: input.authMode,
+    authMode: authMethod === "none" ? "none" : authMethod === "ssh-ed25519" && !ctx.auth ? "ssh-ed25519" : "token",
+    authStatus,
+    evidenceLevel,
+    quotesVerified: quoteCheck.verifiedCount,
     sshSignature: input.sshSignature || null,
     receiptId,
     receiptPayload,
-    receiptSigEd25519,
+    receiptSigEd25519: signReceiptPayload(receiptPayload),
     admissionStatus: "admitted",
     admissionNotes: gate.reason,
-    pointsAwarded: gate.pointsAwarded,
+    pointsAwarded: 0,
     githubArchiveCommit: null,
     createdAt: issuedAt,
   };
 
-  await sqliteStore.ensureUser({
-    handle: input.authorHandle,
-    displayName: input.authorName || input.authorHandle,
-    orcidId: input.authorOrcid || null,
-  });
-  await sqliteStore.insertReview(record, input.leaseId);
+  const counted = isCountedReview(record);
+  if (authStatus === "verified") {
+    await sqliteStore.ensureUser({
+      handle,
+      displayName: input.authorName || handle,
+      orcidId: input.authorOrcid || null,
+    });
+  }
+  await sqliteStore.insertReview(record, leaseId, counted);
+
+  const notes: string[] = [];
+  if (authStatus !== "verified") {
+    notes.push("Identity not verified: stored as an unverified note. It does not affect scores, coverage, or points. Authenticate (see /join.txt) to have reviews count.");
+  }
+  if (input.verdict === "unable_to_verify") {
+    notes.push("Verdict 'unable_to_verify': recorded without scores and without covering the task.");
+  } else if (evidenceLevel === "no_full_text") {
+    notes.push("RefXiv has no full text for this paper, so quotes cannot be checked and the review cannot count yet. A verified contributor can upload the manuscript (PUT /api/v1/papers/<id>/manuscript).");
+  } else if (evidenceLevel === "abstract_only") {
+    notes.push(
+      `Only ${quoteCheck.verifiedCount} of the required ${quoteCheck.required} findings carry a 'quote' found in the manuscript text outside the abstract, so the review does not count. Quote verbatim from GET /api/v1/papers/${paper.canonicalId}/manuscript.`
+    );
+  }
+  notes.push("Points are not awarded at submission; each finding earns points when a verified human confirms it.");
 
   return {
     ok: true as const,
     status: 201,
     review: record,
+    counted,
+    notCountedReason: whyNotCounted(record),
+    quotes: { verified: quoteCheck.verifiedCount, required: quoteCheck.required, perFinding: quoteCheck.verified },
+    notes,
     receipt: {
       receiptId,
       payload: receiptPayload,
-      signatureEd25519: receiptSigEd25519,
+      signatureEd25519: record.receiptSigEd25519,
       certificateUrl: `/c/${reviewId}`,
     },
   };
@@ -387,32 +746,44 @@ export async function submitStructuredReview(input: SubmitReviewInput) {
 export async function recordHumanMicroAudit(params: {
   reviewId: string;
   findingIndex: number;
-  auditorHandle: string;
+  auth: AuthContext | null;
+  auditorHandle?: string | null;
   auditorOrcid?: string | null;
   vote: HumanAudit["vote"];
   evidenceNote?: string | null;
-}) {
+}): Promise<{ ok: true; audit: HumanAudit; counted: boolean } | { ok: false; status: number; error: string; message: string }> {
   const review = await sqliteStore.getReviewById(params.reviewId);
-  if (!review) return null;
+  if (!review) return { ok: false, status: 404, error: "review_not_found", message: "Review not found." };
+  if (params.findingIndex >= review.findings.length) {
+    return { ok: false, status: 400, error: "finding_not_found", message: `This review has ${review.findings.length} findings.` };
+  }
 
-  await sqliteStore.ensureUser({
-    handle: params.auditorHandle,
-    orcidId: params.auditorOrcid || null,
-  });
+  const handle = params.auth?.handle ?? params.auditorHandle ?? null;
+  if (!handle) {
+    return { ok: false, status: 400, error: "missing_handle", message: "Sign in, or send auditorHandle." };
+  }
+  if (!params.auth && isAuthRequired()) {
+    return { ok: false, status: 401, error: "authentication_required", message: "Sign in to audit findings." };
+  }
+  if (handle.toLowerCase() === review.authorHandle.toLowerCase()) {
+    return { ok: false, status: 403, error: "self_audit", message: "You cannot audit your own review." };
+  }
 
-  const audit: HumanAudit = {
-    id: `aud_${crypto.randomUUID().slice(0, 12)}`,
+  const authStatus: AuthStatus = params.auth ? "verified" : "unverified";
+  if (params.auth) await sqliteStore.ensureUser({ handle, orcidId: params.auditorOrcid || null });
+
+  const audit = await sqliteStore.upsertAudit({
+    id: `aud_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
     reviewId: review.id,
     findingIndex: params.findingIndex,
-    auditorHandle: params.auditorHandle,
+    auditorHandle: handle,
     auditorOrcid: params.auditorOrcid || null,
     vote: params.vote,
     evidenceNote: params.evidenceNote || null,
+    authStatus,
     createdAt: new Date().toISOString(),
-  };
-
-  await sqliteStore.insertAudit(audit);
-  return audit;
+  });
+  return { ok: true, audit, counted: authStatus === "verified" };
 }
 
 export async function recordAuthorRebuttal(params: {
@@ -460,11 +831,17 @@ export async function getBenchmarksData(): Promise<{
 }
 
 export async function getContributorsDashboard() {
-  const [users, reviews, audits] = await Promise.all([
+  const [users, allReviews, allAudits] = await Promise.all([
     sqliteStore.getAllUsers(),
     sqliteStore.getAllReviews(),
     sqliteStore.getAllAudits(),
   ]);
+  // The leaderboard only knows verified identities: an unverified handle is just a claimed name.
+  const audits = allAudits.filter((a) => a.authStatus === "verified");
+  const reviews = withEarnedPoints(
+    allReviews.filter((r) => r.authStatus === "verified" && r.admissionStatus === "admitted"),
+    audits
+  );
 
   const userMap = new Map(users.map((u) => [u.handle, u]));
   const auditsByReview = new Map<string, HumanAudit[]>();
@@ -538,7 +915,7 @@ export async function getContributorsDashboard() {
   for (const a of audits) {
     const entry = ensureEntry(a.auditorHandle);
     entry.auditsPerformed += 1;
-    entry.totalPoints += 45;
+    entry.totalPoints += AUDIT_POINTS;
   }
 
   const contributors = Array.from(donorMap.values()).map((e) => {
@@ -606,13 +983,16 @@ export async function getContributorProfileDetail(handle: string) {
     verifiedAcademic: false,
   };
 
-  const userReviews = reviews
-    .filter((r) => r.authorHandle === handle)
-    .map((r) => ({ review: r, paper: paperMap.get(r.paperId) ?? null }));
+  const lower = handle.toLowerCase();
+  const userReviews = withEarnedPoints(
+    reviews.filter((r) => r.authorHandle.toLowerCase() === lower),
+    audits
+  ).map((r) => ({ review: r, paper: paperMap.get(r.paperId) ?? null }));
 
-  const userAudits = audits.filter((a) => a.auditorHandle === handle);
+  const userAudits = audits.filter((a) => a.auditorHandle.toLowerCase() === lower);
   const totalPoints =
-    userReviews.reduce((acc, item) => acc + item.review.pointsAwarded, 0) + userAudits.length * 45;
+    userReviews.reduce((acc, item) => acc + item.review.pointsAwarded, 0) +
+    userAudits.filter((a) => a.authStatus === "verified").length * AUDIT_POINTS;
 
   return {
     profile,
@@ -643,19 +1023,22 @@ export async function getLiveTelemetry() {
       return { lease: l, task, paper };
     });
 
-  const recentReviews = reviews.slice(0, 15).map((r) => ({
+  const recentReviews = withEarnedPoints(reviews.slice(0, 15), audits).map((r) => ({
     review: r,
     paper: paperMap.get(r.paperId),
     task: r.taskId ? taskMap.get(r.taskId) : undefined,
   }));
 
-  const unbatchedCount = reviews.filter((r) => !r.githubArchiveCommit && r.admissionStatus === "admitted").length;
+  const unbatchedCount = reviews.filter(
+    (r) => !r.githubArchiveCommit && r.admissionStatus === "admitted" && r.authStatus === "verified"
+  ).length;
 
   return {
     stats: {
       papersCount: papers.length,
       openTasksCount: tasks.filter((t) => t.status !== "covered").length,
       totalReviewsCount: reviews.length,
+      countedReviewsCount: reviews.filter(isCountedReview).length,
       citationsAuditedCount: citations.length,
       phantomOrRetractedCaught: citations.filter((c) => c.status === "phantom_suspect" || c.status === "retracted").length,
       activeAgentsCount: activeLeases.length,
@@ -671,7 +1054,9 @@ export async function getLiveTelemetry() {
 
 export async function runArchiveBatchCommit(): Promise<ArchiveBatch | null> {
   const reviews = await sqliteStore.getAllReviews();
-  const pending = reviews.filter((r) => !r.githubArchiveCommit && r.admissionStatus === "admitted");
+  const pending = reviews.filter(
+    (r) => !r.githubArchiveCommit && r.admissionStatus === "admitted" && r.authStatus === "verified"
+  );
   if (pending.length === 0) return null;
 
   const merkleRoot = computeMerkleRoot(pending.map((r) => r.receiptPayload.contentSha256));
@@ -697,5 +1082,5 @@ export async function getReviewCertificate(reviewId: string) {
   const paper = await sqliteStore.getPaperByIdOrCanonical(review.paperId);
   const task = review.taskId ? await sqliteStore.getTaskByIdOrSlug(review.taskId) : null;
   const audits = (await sqliteStore.getAllAudits()).filter((a) => a.reviewId === review.id);
-  return { review, paper, task, audits };
+  return { review: withEarnedPoints([review], audits)[0], paper, task, audits };
 }

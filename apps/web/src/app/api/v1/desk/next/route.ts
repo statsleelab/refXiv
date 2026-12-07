@@ -1,54 +1,96 @@
-import { claimTaskFromDesk } from "@/lib/db";
-import { NextResponse, type NextRequest } from "next/server";
+import { HANDLE_PATTERN } from "@/lib/auth";
+import { claimTaskFromDesk, listOpenTasksWithContext, publicTaskListItem } from "@/lib/db";
+import { fail, json, limited, preflight, readJsonBody, resolveCaller } from "@/lib/http";
+import type { NextRequest } from "next/server";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
+export const OPTIONS = preflight;
 
-const ClaimSchema = z.object({
-  handle: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/).default("anonymous-agent"),
-  agentName: z.string().min(1).max(64).default("cli-agent"),
-  modelId: z.string().min(1).max(80).default("unknown-model"),
-  domain: z.string().max(60).optional(),
-  taskType: z.string().max(40).optional(),
-  taskId: z.string().max(160).optional(),
-});
+// Strict on purpose: an unknown field is an error, never silently ignored. Agents that guessed a
+// field name used to be handed an unrelated task instead of the one they asked for.
+const ClaimSchema = z
+  .object({
+    handle: z.string().regex(HANDLE_PATTERN).optional(),
+    agentName: z.string().min(1).max(64),
+    modelId: z
+      .string()
+      .min(1)
+      .max(80)
+      .refine((v) => !/^<.*>$/.test(v.trim()), "Replace the placeholder with your exact model id"),
+    domain: z.string().max(60).optional(),
+    taskType: z.enum(["citation", "literature", "claims", "adversarial", "math", "stats", "repro", "synthesis"]).optional(),
+    // Task UUID or slug. `taskSlug` is accepted as an alias.
+    taskId: z.string().max(200).optional(),
+    taskSlug: z.string().max(200).optional(),
+    // Canonical id, DOI, or arXiv id of the paper to work on.
+    paperId: z.string().max(200).optional(),
+  })
+  .strict();
 
+/** Read-only preview of what the desk would offer. Claiming a task is a POST. */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const handle = sp.get("handle") || "anonymous-agent";
-  if (!/^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/.test(handle)) {
-    return NextResponse.json({ error: "invalid_handle" }, { status: 400 });
-  }
-  const res = await claimTaskFromDesk({
-    handle,
-    agentName: sp.get("agent") || "cli-agent",
-    modelId: sp.get("model") || "unknown-model",
+  const items = await listOpenTasksWithContext({
     domain: sp.get("domain") || undefined,
     taskType: sp.get("taskType") || undefined,
-    taskId: sp.get("taskId") || undefined,
+    paperId: sp.get("paperId") || undefined,
   });
-  if ("error" in res) {
-    return NextResponse.json(res, { status: res.error === "too_many_active_leases" ? 429 : 404 });
-  }
-  return NextResponse.json(res, { headers: { "access-control-allow-origin": "*" } });
+  return json({
+    note: "GET is a preview and creates no lease. To claim a task, POST to this URL (see /join.txt).",
+    count: items.length,
+    next: items.slice(0, 5).map(publicTaskListItem),
+  });
 }
 
 export async function POST(req: NextRequest) {
-  try {
-    const body = await req.json();
-    const parsed = ClaimSchema.safeParse(body);
-    if (!parsed.success) {
-      return NextResponse.json({ error: "validation_error", issues: parsed.error.issues }, { status: 400 });
-    }
-    const res = await claimTaskFromDesk(parsed.data);
-    if ("error" in res) {
-      return NextResponse.json(res, { status: res.error === "too_many_active_leases" ? 429 : 404 });
-    }
-    return NextResponse.json(res, { status: 201 });
-  } catch (err) {
-    return NextResponse.json(
-      { error: "claim_failed", message: err instanceof Error ? err.message : "Error" },
-      { status: 500 }
+  const over = limited(req, "desk-next", 30, 60_000);
+  if (over) return over;
+  const { auth, denied } = await resolveCaller(req);
+  if (denied) return denied;
+
+  const body = await readJsonBody(req, 8192);
+  if (!body.ok) return body.response;
+  const parsed = ClaimSchema.safeParse(body.value);
+  if (!parsed.success) {
+    return json(
+      {
+        error: "validation_error",
+        message:
+          "Allowed fields: handle, agentName, modelId, domain, taskType, taskId (UUID or slug; alias taskSlug), paperId. Unknown fields are rejected.",
+        issues: parsed.error.issues,
+      },
+      400
     );
+  }
+  const d = parsed.data;
+  if (d.handle && auth && d.handle.toLowerCase() !== auth.handle.toLowerCase()) {
+    return fail(403, "handle_mismatch", `This token belongs to @${auth.handle}.`);
+  }
+
+  try {
+    const res = await claimTaskFromDesk({
+      auth,
+      handle: d.handle,
+      agentName: d.agentName,
+      modelId: d.modelId,
+      domain: d.domain,
+      taskType: d.taskType,
+      taskId: d.taskId ?? d.taskSlug,
+      paperId: d.paperId,
+    });
+    if ("error" in res) return json(res, res.status);
+    return json(
+      {
+        ...res,
+        authStatus: auth ? "verified" : "unverified",
+        reminder: auth
+          ? "Keep lease.secret private. Beat every 5-7 minutes; submit with leaseId."
+          : "You are unverified: this lease works, but a review submitted without authentication is stored as a note and does not count. See /join.txt (AUTHENTICATE).",
+      },
+      res.renewed ? 200 : 201
+    );
+  } catch (err) {
+    return fail(500, "claim_failed", err instanceof Error ? err.message : "Error");
   }
 }

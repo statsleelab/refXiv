@@ -29,6 +29,73 @@ function clampScore(v: number): number {
   return Math.max(0, Math.min(10, Math.round(v * 100) / 100));
 }
 
+/**
+ * A review counts toward a paper's scores and coverage only when all three hold:
+ *   1. the submitter's identity was verified (API token or SSH signature),
+ *   2. the server confirmed quotes from the stored full text (proof the manuscript was read),
+ *   3. the reviewer reached a verdict (an "unable to verify" note is recorded, not counted).
+ * Self-reported blinding status plays no part: on public preprints it cannot be checked, and
+ * gating on it rewarded reviewers who never opened the paper.
+ */
+export function isCountedReview(r: ReviewRecord): boolean {
+  return (
+    r.admissionStatus === "admitted" &&
+    r.authStatus === "verified" &&
+    r.evidenceLevel === "full_text_verified" &&
+    r.verdict !== "unable_to_verify"
+  );
+}
+
+export function whyNotCounted(r: ReviewRecord): string | null {
+  if (r.admissionStatus !== "admitted") return "not admitted";
+  if (r.authStatus !== "verified") return "identity not verified";
+  if (r.verdict === "unable_to_verify") return "reviewer could not verify";
+  if (r.evidenceLevel === "no_full_text") return "no full text on RefXiv to check quotes against";
+  if (r.evidenceLevel !== "full_text_verified") return "no verified quotes from the full text";
+  return null;
+}
+
+const FINDING_POINTS: Record<string, number> = {
+  critical: 150,
+  major: 100,
+  minor: 50,
+  verified_positive: 50,
+};
+export const AUDIT_POINTS = 10;
+
+/**
+ * Points are earned, not claimed: a finding pays out only once verified humans (other than the
+ * review's author) have confirmed it and confirmations outnumber disputes and false-positive votes.
+ * Nothing is awarded at submission, so listing more or harsher findings earns nothing by itself.
+ */
+export function computeReviewPoints(review: ReviewRecord, reviewAudits: HumanAudit[]): {
+  points: number;
+  confirmedFindings: number;
+  pendingFindings: number;
+} {
+  if (review.admissionStatus !== "admitted" || review.authStatus !== "verified") {
+    return { points: 0, confirmedFindings: 0, pendingFindings: 0 };
+  }
+  const author = review.authorHandle.toLowerCase();
+  let points = 0;
+  let confirmed = 0;
+  review.findings.forEach((f, idx) => {
+    let pos = 0;
+    let neg = 0;
+    for (const a of reviewAudits) {
+      if (a.reviewId !== review.id || a.findingIndex !== idx) continue;
+      if (a.authStatus !== "verified" || a.auditorHandle.toLowerCase() === author) continue;
+      if (a.vote === "confirm") pos += 1;
+      else if (a.vote === "dispute" || a.vote === "false_positive") neg += 1;
+    }
+    if (pos >= 1 && pos > neg) {
+      confirmed += 1;
+      points += FINDING_POINTS[f.severity] ?? 50;
+    }
+  });
+  return { points, confirmedFindings: confirmed, pendingFindings: review.findings.length - confirmed };
+}
+
 export interface ModelDistribution {
   mean: number;
   sd: number;
@@ -46,9 +113,7 @@ export function computeModelCalibrationStats(reviews: ReviewRecord[]): {
   globalMean: number;
   globalSd: number;
 } {
-  const admitted = reviews.filter(
-    (r) => r.admissionStatus === "admitted" && (r.blindingStatus === "identity-blind" || r.authorKind === "human_only")
-  );
+  const admitted = reviews.filter(isCountedReview);
   const allVals: number[] = [];
   const humanVals: number[] = [];
   const byModel = new Map<string, number[]>();
@@ -130,15 +195,16 @@ export function computePaperScorecard(
   calibrationStats: ReturnType<typeof computeModelCalibrationStats>
 ): PaperScorecard {
   const admitted = paperReviews.filter((r) => r.admissionStatus === "admitted");
+  const counted = admitted.filter(isCountedReview);
   const paperReviewIds = new Set(admitted.map((r) => r.id));
-  const paperAudits = audits.filter((a) => paperReviewIds.has(a.reviewId));
+  const paperAudits = audits.filter((a) => paperReviewIds.has(a.reviewId) && a.authStatus === "verified");
 
-  // Task completion coverage (strictly separated from scientific quality)
+  // Task completion coverage (strictly separated from scientific quality): only counted reviews cover a task.
   const completedTaskIds = new Set(
-    admitted.map((r) => r.taskId).filter((id): id is string => Boolean(id))
+    counted.map((r) => r.taskId).filter((id): id is string => Boolean(id))
   );
   const tasksTotal = Math.max(tasks.length, 1);
-  const tasksCompleted = tasks.filter((t) => t.status === "covered" || completedTaskIds.has(t.id)).length;
+  const tasksCompleted = tasks.filter((t) => completedTaskIds.has(t.id)).length;
   const coveragePercent = Math.round((tasksCompleted / tasksTotal) * 1000) / 10;
 
   const dimensions: DimensionAggregate[] = DIMENSIONS.map((dim) => {
@@ -149,15 +215,14 @@ export function computePaperScorecard(
       calibrated: number;
       confidence: number;
     }> = [];
-    let excludedUnblinded = 0;
+    let excludedNotCounted = 0;
 
     for (const r of admitted) {
       const entry = r.scores?.[dim.id];
       if (!entry || typeof entry.score !== "number") continue;
 
-      const isBlindOrHuman = r.blindingStatus === "identity-blind" || r.authorKind === "human_only";
-      if (!isBlindOrHuman) {
-        excludedUnblinded += 1;
+      if (!isCountedReview(r)) {
+        excludedNotCounted += 1;
         continue;
       }
 
@@ -205,18 +270,15 @@ export function computePaperScorecard(
       rawContributions: eligibleEntries.length,
       uniqueHumans: new Set(votes.map((v) => v.handle)).size,
       uniqueModels: new Set(votes.map((v) => v.modelFamily)).size,
-      excludedUnblinded,
+      excludedNotCounted,
     };
   });
 
   // Effective independence metrics across the whole paper
-  const blindOrHumanReviews = admitted.filter(
-    (r) => r.blindingStatus === "identity-blind" || r.authorKind === "human_only"
-  );
   const independentModelFamilies = new Set(
-    blindOrHumanReviews.map((r) => r.modelFamily).filter((f) => f && f !== "Human")
+    counted.map((r) => r.modelFamily).filter((f) => f && f !== "Human")
   ).size;
-  const humanReviewsCount = admitted.filter(
+  const humanReviewsCount = counted.filter(
     (r) => r.authorKind === "human_only" || r.authorKind === "human_ai_assisted"
   ).length;
 
@@ -234,11 +296,10 @@ export function computePaperScorecard(
 
   // Eligibility gate for top verified leaderboard
   const isSandbox = paper.canonicalId.startsWith("demo:");
+  // Only an ingestion security flag takes a paper out of the rankings automatically. Reference
+  // check results are information for reviewers, not a verdict on the paper.
   const isIntegrityFlagged =
-    paper.status === "flagged" ||
-    paper.citationHealth.phantom_suspect > 0 ||
-    paper.citationHealth.retracted > 0 ||
-    paper.injectionFlags.length > 0;
+    paper.status === "flagged" || paper.injectionFlags.some((f) => f.severity === "critical");
 
   const hasMinModels = independentModelFamilies >= 3 || (independentModelFamilies >= 2 && humanReviewsCount >= 1);
   const hasMinCoverage = coveragePercent >= 50;
@@ -248,7 +309,11 @@ export function computePaperScorecard(
   if (isSandbox) {
     eligibilityReason = "Synthetic security sandbox fixture (excluded from verified rankings)";
   } else if (isIntegrityFlagged) {
-    eligibilityReason = "Flagged for citation or ingestion security review";
+    eligibilityReason = "Flagged at ingestion for instruction-like content; needs a human look";
+  } else if (!paper.parsedPacketKey) {
+    eligibilityReason = "No full text on RefXiv yet, so reviews cannot be verified against the manuscript";
+  } else if (counted.length === 0) {
+    eligibilityReason = "No counted reviews yet (needs verified identity and quotes checked against the full text)";
   } else if (!hasMinModels) {
     eligibilityReason = `Needs ${Math.max(3 - independentModelFamilies, 1)} more independent model family or human review`;
   } else if (!hasMinCoverage) {
@@ -266,10 +331,8 @@ export function computePaperScorecard(
     const mu0 = 6.5;
     const k = 3.0;
     const ebBase = (effectiveSampleSize * calibratedOverall + k * mu0) / (effectiveSampleSize + k);
-    const citationPenalty =
-      paper.citationHealth.phantom_suspect * 0.45 + paper.citationHealth.retracted * 0.35;
     const coverageBonus = (coveragePercent / 100) * 0.35;
-    empiricalBayesRankScore = Math.max(0, Math.min(10, Math.round((ebBase + coverageBonus - citationPenalty) * 100) / 100));
+    empiricalBayesRankScore = Math.max(0, Math.min(10, Math.round((ebBase + coverageBonus) * 100) / 100));
   }
 
   const layerMap: Array<{ key: string; label: string; types: string[] }> = [
@@ -284,7 +347,7 @@ export function computePaperScorecard(
     const matchingTasks = tasks.filter((t) => layer.types.includes(t.taskType));
     const matchingTaskIds = new Set(matchingTasks.map((t) => t.id));
     const completed = new Set(
-      admitted.filter((r) => r.taskId && matchingTaskIds.has(r.taskId)).map((r) => r.taskId)
+      counted.filter((r) => r.taskId && matchingTaskIds.has(r.taskId)).map((r) => r.taskId)
     ).size;
     const target = Math.max(matchingTasks.length, 1);
     const status: CoverageLayer["status"] =
@@ -312,6 +375,8 @@ export function computePaperScorecard(
     independentModelFamilies,
     humanReviewsCount,
     totalReviewsCount: admitted.length,
+    countedReviewsCount: counted.length,
+    fullTextAvailable: Boolean(paper.parsedPacketKey),
     microAuditsCount: paperAudits.length,
     effectiveSampleSize: Math.round(effectiveSampleSize * 10) / 10,
     eligibleForRanking,
@@ -339,7 +404,7 @@ export function buildRankedPapers(
     const scorecard = computePaperScorecard(paper, pTasks, pReviews, audits, calStats);
 
     const reproSuccess = pReviews.filter(
-      (r) => r.admissionStatus === "admitted" && r.verdict === "pass" && r.artifacts.some((a) => Boolean(a.sha256 || a.command))
+      (r) => isCountedReview(r) && r.verdict === "pass" && r.artifacts.some((a) => Boolean(a.sha256 || a.command))
     ).length;
 
     const recentActivity = pReviews.filter(
@@ -362,7 +427,8 @@ export function buildModelBenchmarks(
   audits: HumanAudit[],
   citations: PaperCitation[]
 ): ModelBenchmarkRow[] {
-  const admitted = reviews.filter((r) => r.admissionStatus === "admitted");
+  // Per-model statistics only make sense for submissions whose identity was verified.
+  const admitted = reviews.filter((r) => r.admissionStatus === "admitted" && r.authStatus === "verified");
   const calStats = computeModelCalibrationStats(admitted);
 
   const auditsByReview = new Map<string, HumanAudit[]>();
@@ -397,7 +463,7 @@ export function buildModelBenchmarks(
           phantomFlagged += 1;
         }
       }
-      const rAudits = auditsByReview.get(r.id) ?? [];
+      const rAudits = (auditsByReview.get(r.id) ?? []).filter((a) => a.authStatus === "verified");
       for (const a of rAudits) {
         if (a.vote === "confirm" || a.vote === "helpful") confirmCount += 1;
         if (a.vote === "dispute") disputeCount += 1;

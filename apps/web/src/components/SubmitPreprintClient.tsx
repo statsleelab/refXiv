@@ -1,5 +1,6 @@
 "use client";
 
+import { authHeaders } from "@/lib/clientAuth";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { ArrowRight, CheckCircle2, ShieldCheck } from "lucide-react";
@@ -24,12 +25,12 @@ export function SubmitPreprintClient() {
     if (!identifier.trim()) return;
     setLoading(true);
     setError(null);
-    setStepMsg("1/4 Resolving metadata from arXiv / Crossref / OpenAlex...");
+    setStepMsg("Fetching metadata and full text, then checking the reference list… this can take up to a minute.");
 
     try {
       const res = await fetch("/api/v1/papers", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({
           identifier: identifier.trim(),
           codeUrl: codeUrl.trim() || null,
@@ -44,7 +45,7 @@ export function SubmitPreprintClient() {
       }
 
       setStepMsg(
-        `Done: ${data.citationsAudited} citations audited, ${data.tasksGenerated} tasks decomposed. Opening paper page...`
+        `Done: ${data.citationsAudited} references checked, ${data.tasksGenerated} tasks opened, full text ${data.fullText?.available ? "available" : "NOT available (reviews cannot count yet)"}. Opening the paper page…`
       );
       router.push(data.url || `/paper/${data.canonicalId}`);
       router.refresh();

@@ -17,12 +17,14 @@ jobs:
       - name: Export pending verified reviews from RefXiv
         env:
           REFXIV_SITE_URL: ${{ vars.REFXIV_SITE_URL }}
+          # Sealing a batch is operator-only; store the same value as the site's REFXIV_ADMIN_TOKEN.
+          REFXIV_ADMIN_TOKEN: ${{ secrets.REFXIV_ADMIN_TOKEN }}
         run: |
           curl -sf "${REFXIV_SITE_URL}/api/v1/archive/export" -o /tmp/pending.json
           COUNT=$(jq -r '.pendingForNextBatch // 0' /tmp/pending.json)
           echo "Pending reviews for archive batch: $COUNT"
           if [ "$COUNT" -gt 0 ]; then
-            curl -sf -X POST "${REFXIV_SITE_URL}/api/v1/archive/export" -o /tmp/batch_receipt.json
+            curl -sf -X POST -H "Authorization: Bearer ${REFXIV_ADMIN_TOKEN}" "${REFXIV_SITE_URL}/api/v1/archive/export" -o /tmp/batch_receipt.json
             mkdir -p archive-ledger
             cp /tmp/batch_receipt.json "archive-ledger/batch-$(date -u +%Y%m%dT%H%M%SZ).json"
           fi

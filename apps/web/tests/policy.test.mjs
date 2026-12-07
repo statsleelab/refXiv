@@ -1,0 +1,673 @@
+// Policy tests: identity, proof of reading, what counts, earned points, ingestion honesty.
+// Everything here runs offline; external services are replaced by a routed fetch stub.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { after, before, beforeEach, describe, test } from "node:test";
+import ts from "typescript";
+
+const require = createRequire(import.meta.url);
+require.extensions[".ts"] = function compileTs(mod, filename) {
+  const src = fs.readFileSync(filename, "utf8");
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    fileName: filename,
+  });
+  return mod._compile(outputText, filename);
+};
+
+let tmpDir;
+let auth, cryptoMod, db, fulltext, ingest, scoring, schema, store, storage;
+const realFetch = globalThis.fetch;
+
+before(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "refxiv-policy-"));
+  process.env.REFXIV_DATA_DIR = tmpDir;
+  delete process.env.REFXIV_SEED;
+  delete process.env.REFXIV_REQUIRE_AUTH;
+  process.env.REFXIV_ADMIN_TOKEN = "operator-secret-token-0123456789";
+  cryptoMod = require("../src/lib/crypto.ts");
+  auth = require("../src/lib/auth.ts");
+  fulltext = require("../src/lib/fulltext.ts");
+  ingest = require("../src/lib/ingest.ts");
+  scoring = require("../src/lib/scoring.ts");
+  schema = require("../src/lib/schema.ts");
+  storage = require("../src/lib/storage.ts");
+  store = require("../src/lib/db/sqlite.ts").sqliteStore;
+  db = require("../src/lib/db/index.ts");
+});
+
+after(() => {
+  globalThis.fetch = realFetch;
+  if (tmpDir && fs.existsSync(tmpDir)) fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  globalThis.fetch = async (url) => {
+    throw new Error(`unexpected network call in test: ${url}`);
+  };
+  auth.resetRateLimitsForTests();
+});
+
+const headers = (h = {}) => ({ headers: { get: (k) => h[k.toLowerCase()] ?? null } });
+const bearer = (token) => headers({ authorization: `Bearer ${token}` });
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+/** Builds an OpenSSH SSHSIG (what `ssh-keygen -Y sign` emits) with Node's own Ed25519. */
+function makeSshSig(message, namespace) {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const sshString = (d) => {
+    const b = typeof d === "string" ? Buffer.from(d, "utf8") : d;
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(b.length, 0);
+    return Buffer.concat([len, b]);
+  };
+  const rawPub = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  const pubBlob = Buffer.concat([sshString("ssh-ed25519"), sshString(rawPub)]);
+  const digest = crypto.createHash("sha512").update(message).digest();
+  const signed = Buffer.concat([Buffer.from("SSHSIG"), sshString(namespace), sshString(""), sshString("sha512"), sshString(digest)]);
+  const sigBlob = Buffer.concat([sshString("ssh-ed25519"), sshString(crypto.sign(null, signed, privateKey))]);
+  const version = Buffer.alloc(4);
+  version.writeUInt32BE(1, 0);
+  const blob = Buffer.concat([Buffer.from("SSHSIG"), version, sshString(pubBlob), sshString(namespace), sshString(""), sshString("sha512"), sshString(sigBlob)]);
+  return {
+    armored: `-----BEGIN SSH SIGNATURE-----\n${blob.toString("base64").match(/.{1,70}/g).join("\n")}\n-----END SSH SIGNATURE-----\n`,
+    pubLine: `ssh-ed25519 ${pubBlob.toString("base64")} test@refxiv`,
+  };
+}
+
+// -------------------------------------------------------------------------------------------
+describe("identifier normalization", () => {
+  test("maps every common spelling of a preprint to one canonical id", () => {
+    const cases = [
+      ["https://arxiv.org/abs/2612.06864v1", "arxiv:2612.06864"],
+      ["2612.06569", "arxiv:2612.06569"],
+      ["arXiv:2612.05165", "arxiv:2612.05165"],
+      ["https://arxiv.org/pdf/2612.06303", "arxiv:2612.06303"],
+      ["https://arxiv.org/pdf/2612.06303v2.pdf", "arxiv:2612.06303"],
+      // ids from October contain "10." and were previously mistaken for DOIs
+      ["2510.01234", "arxiv:2510.01234"],
+      ["https://arxiv.org/abs/2610.10101", "arxiv:2610.10101"],
+      ["10.48550/arXiv.2401.00001", "arxiv:2401.00001"],
+      ["arxiv:hep-th/9901001", "arxiv:hep-th/9901001"],
+      // bioRxiv content URLs carry a version and a view suffix after the DOI
+      ["https://www.biorxiv.org/content/10.64898/2026.12.01.770487v1", "biorxiv:10.64898/2026.12.01.770487"],
+      ["https://www.biorxiv.org/content/10.64898/2026.12.01.770487v2.full.pdf", "biorxiv:10.64898/2026.12.01.770487"],
+      ["https://www.biorxiv.org/content/10.1101/2024.01.15.575123v3.full", "biorxiv:10.1101/2024.01.15.575123"],
+      ["https://doi.org/10.64898/2026.12.01.770487", "biorxiv:10.64898/2026.12.01.770487"],
+      ["https://www.medrxiv.org/content/10.64898/2026.12.02.26369134v1", "medrxiv:10.64898/2026.12.02.26369134"],
+      ["10.1093/bioadv/vbad100", "doi:10.1093/bioadv/vbad100"],
+    ];
+    for (const [input, expected] of cases) {
+      assert.equal(ingest.normalizePreprintIdentifier(input).canonicalId, expected, input);
+    }
+  });
+
+  test("refuses input it cannot identify instead of inventing a record", () => {
+    for (const junk of ["hello world", "<script>alert(1)</script>", "https://example.com/paper"]) {
+      assert.throws(() => ingest.normalizePreprintIdentifier(junk), (e) => e.code === "unsupported_identifier" && e.httpStatus === 400);
+    }
+  });
+
+  test("bare bioRxiv-family DOIs resolve to both candidate ids until the API settles the server", () => {
+    const parsed = ingest.normalizePreprintIdentifier("10.64898/2026.12.02.26369134");
+    assert.deepEqual(ingest.canonicalIdCandidates(parsed), [
+      "biorxiv:10.64898/2026.12.02.26369134",
+      "medrxiv:10.64898/2026.12.02.26369134",
+    ]);
+  });
+});
+
+// -------------------------------------------------------------------------------------------
+const ABSTRACT = "We study burden tests for rare variants and show valid error control in simulation, with a convergence theorem.";
+const FILLER = Array.from({ length: 40 }, (_, i) => `Filler sentence number ${i} about the estimator and its sampling distribution.`).join(" ");
+const ARXIV_HTML = `<html><body><article class="ltx_document">
+<h1 class="ltx_title ltx_title_document">A Test of Burden Statistics</h1>
+<div class="ltx_authors"><span class="ltx_personname">Ada Lovelace</span><span class="ltx_role_affiliation">Analytical Engine Lab</span></div>
+<div class="ltx_abstract"><h6 class="ltx_title">Abstract</h6><p>${ABSTRACT}</p></div>
+<p>Corresponding author: Ada Lovelace (ada@example.org)</p>
+<section><h2>1 Introduction</h2><p>Rare variants matter. The statistic is <math alttext="T = \\sum_i w_i G_i"><mi>T</mi><annotation encoding="application/x-tex">ignored</annotation></math> as usual. ${FILLER}</p></section>
+<section><h2>3 Results</h2><p>The E-Burden statistic shows a mildly liberal tendency for Gaussian outcomes with a window size of 100.</p>
+<table><tr><th>Family</th><th>s</th><th>E-Burden</th></tr><tr><td>Gaussian</td><td>100</td><td>0.085</td></tr></table>
+<p>${FILLER}</p></section>
+<section><h2>Acknowledgments</h2><p>We thank the Analytical Engine Lab and grant R01-123456.</p></section>
+<section><h2>Author Contributions</h2><p>Ada Lovelace did everything.</p></section>
+<section class="ltx_bibliography"><h2>References</h2><ul>
+<li id="bib.bib1" class="ltx_bibitem"><span class="ltx_tag ltx_tag_bibitem">Wu et al. (2011)</span><span class="ltx_bibblock">M. C. Wu and X. Lin</span><span class="ltx_bibblock">Rare-variant association testing with SKAT.</span><span class="ltx_bibblock">External Links: <a href="https://dx.doi.org/10.1016/j.ajhg.2011.05.029" class="ltx_ref doi">Document</a></span><span class="ltx_bibblock ltx_bib_cited">Cited by: <a href="#S1">§1</a></span></li>
+<li id="bib.bib2" class="ltx_bibitem"><span class="ltx_tag ltx_tag_bibitem">Doe (2020)</span><span class="ltx_bibblock">J. Doe. An unpublished note on burden tests. Technical report.</span></li>
+</ul></section>
+</article></body></html>`;
+
+describe("full text conversion and proof of reading", () => {
+  test("converts arXiv HTML: keeps content, math and tables; removes identity blocks; numbers references", () => {
+    const m = fulltext.htmlToManuscript(ARXIV_HTML);
+    assert.match(m.text, /^# A Test of Burden Statistics/);
+    assert.match(m.text, /## 3 Results/);
+    assert.match(m.text, /\$T = \\sum_i w_i G_i\$/);
+    assert.match(m.text, /Gaussian \| 100 \| 0\.085/);
+    for (const leaked of ["Lovelace", "Analytical Engine", "ada@example.org", "R01-123456", "Author Contributions"]) {
+      assert.equal(m.text.includes(leaked), false, `leaked: ${leaked}`);
+    }
+    assert.equal(m.references.length, 2);
+    assert.match(m.references[0], /10\.1016\/j\.ajhg\.2011\.05\.029/);
+    assert.equal(m.references[0].includes("Cited by"), false);
+    assert.deepEqual(fulltext.extractReferenceIds(m.references[0]), { doi: "10.1016/j.ajhg.2011.05.029" });
+    assert.deepEqual(fulltext.extractReferenceIds(m.references[1]), {});
+    // Percent-encoded DOIs in links and trailing punctuation in prose must not break registry lookups.
+    assert.equal(fulltext.extractReferenceIds("Chou. https://dx.doi.org/10.1016/0047-259X%2888%2990107-8").doi, "10.1016/0047-259X(88)90107-8");
+    assert.equal(fulltext.extractReferenceIds("(see doi:10.1016/S0140-6736(20)30183-5).").doi, "10.1016/S0140-6736(20)30183-5");
+    assert.equal(fulltext.extractReferenceIds("Smith 2020, doi:10.1000/xyz123.").doi, "10.1000/xyz123");
+  });
+
+  test("converts JATS XML and drops contributor, affiliation, funding and acknowledgement blocks", () => {
+    const jats = `<article><front><article-meta><title-group><article-title>Pilot Trial of X</article-title></title-group>
+      <contrib-group><contrib><name><surname>Curie</surname><given-names>Marie</given-names></name></contrib></contrib-group>
+      <aff>Radium Institute</aff><abstract><p>We ran a pilot trial.</p></abstract><funding-group><funding-statement>Funded by ZZZ-999</funding-statement></funding-group></article-meta></front>
+      <body><sec><title>Methods</title><p>Participants were randomised before consent was obtained. ${FILLER}</p>
+      <table-wrap><table><tr><td>Recruitment</td><td>66/128</td></tr></table></table-wrap></sec></body>
+      <back><ack><p>Thanks to the Radium Institute.</p></ack><ref-list><ref id="r1"><label>1</label><mixed-citation>Smith J. Trials. <pub-id pub-id-type="doi">10.1000/xyz123</pub-id></mixed-citation></ref></ref-list></back></article>`;
+    const m = fulltext.jatsToManuscript(jats);
+    assert.match(m.text, /# Pilot Trial of X/);
+    assert.match(m.text, /## Methods/);
+    assert.match(m.text, /Recruitment \| 66\/128/);
+    for (const leaked of ["Curie", "Radium", "ZZZ-999"]) assert.equal(m.text.includes(leaked), false, `leaked: ${leaked}`);
+    assert.equal(m.references.length, 1);
+    assert.equal(fulltext.extractReferenceIds(m.references[0]).doi, "10.1000/xyz123");
+  });
+
+  test("verifies quotes against the manuscript, ignoring spacing and punctuation, and rejects the rest", () => {
+    const m = fulltext.htmlToManuscript(ARXIV_HTML);
+    const abstract = ABSTRACT;
+    const check = fulltext.verifyQuotes(m.text, abstract, [
+      { quote: "The E-Burden statistic shows a mildly liberal  tendency for Gaussian outcomes" }, // real, extra space
+      { quote: ABSTRACT }, // abstract only
+      { quote: "The authors clearly demonstrate that everything is statistically perfect here." }, // invented
+      { quote: "too short" },
+      {},
+      { quote: "the e-burden statistic shows a mildly liberal tendency for gaussian outcomes" }, // same passage reused
+    ]);
+    assert.deepEqual(check.verified, [true, false, false, false, false, false]);
+    assert.equal(check.grounded, false); // 1 verified < 2 required
+
+    const single = fulltext.verifyQuotes(m.text, abstract, [{ quote: "Gaussian outcomes with a window size of 100." }]);
+    assert.equal(single.required, 1);
+    assert.equal(single.grounded, true);
+
+    assert.equal(fulltext.verifyQuotes(null, abstract, [{ quote: "anything at all that is long enough to be a quote" }]).grounded, false);
+  });
+
+  test("splits a numbered reference section out of plain PDF text", () => {
+    const text = ["Body text.", "References", ...Array.from({ length: 6 }, (_, i) => `[${i + 1}] Author ${i}. A title that is long enough ${i}. Journal, 2020.`)].join("\n");
+    assert.equal(fulltext.splitReferenceSection(text).length, 6);
+    assert.deepEqual(fulltext.splitReferenceSection("No reference heading here."), []);
+  });
+
+  test("prefers the code link the manuscript declares over a truncated one the submitter typed", () => {
+    const abstract = "Code: https://github.com/jaume2000/dynamics_skip_nn.";
+    assert.equal(ingest.resolveCodeUrl("https://github.com/jaume2000/dyn", [abstract]), "https://github.com/jaume2000/dynamics_skip_nn");
+    assert.equal(ingest.resolveCodeUrl(null, [abstract]), "https://github.com/jaume2000/dynamics_skip_nn");
+    assert.equal(ingest.resolveCodeUrl("not a url", ["no links"]), null);
+    assert.equal(ingest.resolveCodeUrl("https://gitlab.com/a/b", ["no links"]), "https://gitlab.com/a/b");
+  });
+});
+
+// -------------------------------------------------------------------------------------------
+describe("ingestion states only what it can prove", () => {
+  test("stores nothing when the source has no metadata (no placeholder records)", async () => {
+    globalThis.fetch = async () => new Response("rate limited", { status: 429 });
+    await assert.rejects(
+      () => ingest.ingestLivePreprint({ identifier: "2612.99999" }),
+      (e) => e.code === "metadata_unavailable" && e.httpStatus === 502
+    );
+    await assert.rejects(() => db.ingestAndSavePaper({ identifier: "2612.99999" }), (e) => e.code === "metadata_unavailable");
+    assert.equal((await store.getAllPapers()).length, 0);
+  });
+
+  test("classifies a shared-prefix DOI by asking the bioRxiv API, and audits every deposited reference", async () => {
+    const doi = "10.64898/2026.12.02.26369134";
+    const refs = [
+      { DOI: "10.1000/known", unstructured: "Known A. A real paper. 2020." },
+      { DOI: "10.1000/retracted", unstructured: "Gone B. A retracted paper. 2019." },
+      { DOI: "10.1000/ghost", unstructured: "Ghost C. A paper nobody can find. 2021." },
+      { DOI: "10.5281/zenodo.123", unstructured: "Data D. A dataset on Zenodo. 2022." },
+      { unstructured: "Book E. A monograph with no identifier. 1999." },
+    ];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("api.biorxiv.org/details/biorxiv/")) return jsonResponse({ collection: [] });
+      if (u.includes("api.biorxiv.org/details/medrxiv/")) {
+        return jsonResponse({
+          collection: [
+            { title: "A Pilot RCT", abstract: "Background: pilot trial of immersive activity.", authors: "Ibrahim, S.; Katapally, T.", category: "medical education", date: "2026-12-02", version: "1", jatsxml: "" },
+            { title: "A Pilot RCT (revised)", abstract: "Background: pilot trial of immersive activity, revised.", authors: "Ibrahim, S.; Katapally, T.", category: "medical education", date: "2026-12-05", version: "2", jatsxml: "" },
+          ],
+        });
+      }
+      if (u.includes("api.crossref.org/works/")) return jsonResponse({ message: { title: ["A Pilot RCT"], abstract: "x", reference: refs } });
+      if (u.includes("api.openalex.org/works?filter=doi:")) {
+        return jsonResponse({
+          results: [
+            { id: "https://openalex.org/W1", doi: "https://doi.org/10.1000/known", title: "A real paper", is_retracted: false },
+            { id: "https://openalex.org/W2", doi: "https://doi.org/10.1000/retracted", title: "A retracted paper", is_retracted: true },
+          ],
+        });
+      }
+      if (u.includes("doi.org/api/handles/10.1000/ghost")) return jsonResponse({ responseCode: 100 }, 404);
+      if (u.includes("doi.org/api/handles/10.5281/zenodo.123")) return jsonResponse({ responseCode: 1 });
+      // No full text is served to the test (europepmc, publisher PDF).
+      return new Response("blocked", { status: 403 });
+    };
+
+    const out = await ingest.ingestLivePreprint({ identifier: doi });
+    assert.equal(out.paper.canonicalId, `medrxiv:${doi}`);
+    assert.equal(out.paper.sourceType, "medrxiv");
+    assert.equal(out.paper.version, "v2");
+    assert.deepEqual(out.paper.authors, ["Ibrahim, S.", "Katapally, T."]);
+    assert.deepEqual(out.paper.domains, ["Medical Education"]);
+    assert.equal(out.manuscript, null);
+    assert.equal(out.paper.parsedPacketKey, null);
+
+    assert.deepEqual(out.citations.map((c) => c.status), ["verified", "retracted", "phantom_suspect", "verified", "unchecked"]);
+    assert.deepEqual(out.paper.citationHealth, { total: 5, verified: 2, mismatch: 0, retracted: 1, phantom_suspect: 1, unchecked: 1 });
+    // Reference findings raise the paper's priority for reviewers but do not brand the paper.
+    assert.equal(out.paper.status, "queued");
+    assert.equal(out.paper.priorityScore, 92);
+  });
+
+  test("a DOI-like string scraped from loose text is never called a phantom", async () => {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("api.openalex.org")) return jsonResponse({ results: [] });
+      if (u.includes("doi.org/api/handles/")) return jsonResponse({ responseCode: 100 }, 404);
+      throw new Error(`unexpected ${u}`);
+    };
+    const { citations } = await ingest.verifyPaperCitations("p", [
+      { rawText: "Someone. Title. doi:10.1000/trunc", doi: "10.1000/trunc", doiReliable: false },
+    ]);
+    assert.equal(citations[0].status, "unchecked");
+  });
+});
+
+// -------------------------------------------------------------------------------------------
+describe("identity", () => {
+  test("API tokens authenticate, are stored hashed, and can be revoked", async () => {
+    const token = await auth.issueApiToken("alice", "invite");
+    assert.match(token, /^rxv_/);
+    assert.deepEqual((await auth.authenticateRequest(bearer(token))).handle, "alice");
+    assert.equal(await auth.authenticateRequest(bearer("rxv_not-a-real-token")), null);
+    assert.equal(await auth.authenticateRequest(headers()), null);
+    const dbFile = fs.readFileSync(path.join(tmpDir, "refxiv.db"));
+    assert.equal(dbFile.includes(Buffer.from(token)), false, "raw token must not be stored");
+
+    assert.equal(await store.revokeApiTokensForHandle("ALICE"), 1);
+    assert.equal(await auth.authenticateRequest(bearer(token)), null);
+  });
+
+  test("operator endpoints need the operator token", () => {
+    assert.equal(auth.isAdminRequest(bearer("operator-secret-token-0123456789")), true);
+    assert.equal(auth.isAdminRequest(bearer("operator-secret-token-012345678X")), false);
+    assert.equal(auth.isAdminRequest(headers()), false);
+  });
+
+  test("SSH enrollment: a signed one-time challenge yields a token; replays and wrong keys do not", async () => {
+    const ch = await auth.createSshChallenge("bob");
+    const { armored, pubLine } = makeSshSig(ch.message, "refxiv-auth");
+    const githubKeys = async (handle, message, sig, ns) => cryptoMod.verifySshSigAgainstPublicKeys(message, sig, handle === "bob" ? [pubLine] : [], ns);
+
+    const ok = await auth.redeemSshChallenge({ handle: "bob", nonce: ch.nonce, signature: armored, verify: githubKeys });
+    assert.equal(ok.ok, true);
+    assert.equal((await auth.authenticateRequest(bearer(ok.token))).handle, "bob");
+
+    // The same signed challenge cannot be redeemed twice.
+    const replay = await auth.redeemSshChallenge({ handle: "bob", nonce: ch.nonce, signature: armored, verify: githubKeys });
+    assert.equal(replay.ok, false);
+
+    // A valid signature by a key that is not on the claimed handle is refused.
+    const ch2 = await auth.createSshChallenge("victim");
+    const forged = makeSshSig(ch2.message, "refxiv-auth");
+    const denied = await auth.redeemSshChallenge({ handle: "victim", nonce: ch2.nonce, signature: forged.armored, verify: githubKeys });
+    assert.equal(denied.ok, false);
+
+    // A signature made for another purpose (namespace) is refused.
+    const ch3 = await auth.createSshChallenge("bob");
+    const wrongNs = makeSshSig(ch3.message, "refxiv-submit");
+    const keys3 = async (h, m, s, ns) => cryptoMod.verifySshSigAgainstPublicKeys(m, s, [wrongNs.pubLine], ns);
+    assert.equal((await auth.redeemSshChallenge({ handle: "bob", nonce: ch3.nonce, signature: wrongNs.armored, verify: keys3 })).ok, false);
+  });
+
+  test("GitHub device flow: pending, then a token bound to the GitHub login; the GitHub token is not kept", async () => {
+    process.env.GITHUB_CLIENT_ID = "Iv1.testclient";
+    try {
+      let approved = false;
+      const gh = async (url, init) => {
+        const u = String(url);
+        if (u.endsWith("/login/device/code")) {
+          assert.equal(JSON.parse(init.body).client_id, "Iv1.testclient");
+          return jsonResponse({ device_code: "dev-123", user_code: "ABCD-1234", verification_uri: "https://github.com/login/device", interval: 5, expires_in: 900 });
+        }
+        if (u.endsWith("/login/oauth/access_token")) {
+          return approved ? jsonResponse({ access_token: "gho_secret" }) : jsonResponse({ error: "authorization_pending" });
+        }
+        if (u === "https://api.github.com/user") {
+          assert.equal(init.headers.authorization, "Bearer gho_secret");
+          return jsonResponse({ login: "carol-gh" });
+        }
+        throw new Error(`unexpected ${u}`);
+      };
+      const start = await auth.startDeviceFlow(gh);
+      assert.equal(start.userCode, "ABCD-1234");
+      assert.deepEqual(await auth.pollDeviceFlow("dev-123", gh), { status: "pending", slowDown: false });
+      approved = true;
+      const done = await auth.pollDeviceFlow("dev-123", gh);
+      assert.equal(done.status, "ok");
+      assert.equal(done.handle, "carol-gh");
+      assert.equal((await auth.authenticateRequest(bearer(done.token))).handle, "carol-gh");
+      assert.equal(fs.readFileSync(path.join(tmpDir, "refxiv.db")).includes(Buffer.from("gho_secret")), false);
+    } finally {
+      delete process.env.GITHUB_CLIENT_ID;
+    }
+    assert.equal((await auth.startDeviceFlow()).ok, false);
+  });
+
+  test("rate limiter refuses the request over the limit and recovers after the window", () => {
+    const t0 = 1_000_000;
+    for (let i = 0; i < 3; i += 1) assert.equal(auth.rateLimit("b", "ip1", 3, 60_000, t0 + i).ok, true);
+    const over = auth.rateLimit("b", "ip1", 3, 60_000, t0 + 10);
+    assert.equal(over.ok, false);
+    assert.ok(over.retryAfterSec >= 59);
+    assert.equal(auth.rateLimit("b", "ip2", 3, 60_000, t0 + 10).ok, true); // other callers unaffected
+    assert.equal(auth.rateLimit("b", "ip1", 3, 60_000, t0 + 60_001).ok, true);
+  });
+});
+
+// -------------------------------------------------------------------------------------------
+describe("desk, submission, audits and points (end to end on the data layer)", () => {
+  const paperId = "paper-e2e";
+  const canonicalId = "arxiv:2612.00001";
+  let tokens = {};
+  let taskStats, taskClaims, taskMath;
+
+  const finding = (over = {}) => ({
+    severity: "major",
+    category: "Statistics",
+    anchor: "Section 3, Table 2",
+    claim: "The paper says the test maintains valid Type I error control.",
+    evidence: "Table 2 reports 0.085 at nominal 0.05 for E-Burden, which is about five standard errors above nominal.",
+    ...over,
+  });
+  const Q1 = "The E-Burden statistic shows a mildly liberal tendency for Gaussian outcomes with a window size of 100.";
+  const Q2 = "Rare variants matter. The statistic is $T = \\sum_i w_i G_i$ as usual.";
+  const review = (over = {}) =>
+    schema.SubmitReviewSchema.parse({
+      paperId: canonicalId,
+      agentName: "test-agent",
+      modelId: "claude-test-1",
+      verdict: "pass_with_concerns",
+      summary: "Read the full text; checked Table 2 against the abstract's error-control claim.",
+      findings: [finding({ quote: Q1 }), finding({ severity: "minor", anchor: "Section 1", quote: Q2 })],
+      scores: { statistical_validity: { score: 5, confidence: 0.8, rationale: "Table 2 shows inflation for one statistic." } },
+      ...over,
+    });
+
+  before(async () => {
+    const manuscript = fulltext.htmlToManuscript(ARXIV_HTML);
+    await storage.putBlob("manuscript/e2e.json", JSON.stringify({ ...manuscript, source: "arxiv-html" }));
+    const paper = {
+      id: paperId,
+      canonicalId,
+      sourceType: "arxiv",
+      version: "v1",
+      title: "A Test of Burden Statistics",
+      abstract: ABSTRACT,
+      authors: ["Ada Lovelace"],
+      domains: ["Statistics & Methodology"],
+      sourceUrl: "https://arxiv.org/abs/2612.00001",
+      pdfUrl: "https://arxiv.org/pdf/2612.00001",
+      codeUrl: null,
+      blindPacketKey: null,
+      parsedPacketKey: "manuscript/e2e.json",
+      fullTextSource: "arxiv-html",
+      fullTextChars: manuscript.text.length,
+      injectionFlags: [],
+      citationHealth: { total: 0, verified: 0, mismatch: 0, retracted: 0, phantom_suspect: 0, unchecked: 0 },
+      status: "queued",
+      priorityScore: 70,
+      publishedAt: "2026-12-01",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const tasks = ingest.decomposeTasksForPaper(paper);
+    await store.insertPaperWithDetails(paper, [], tasks);
+    taskStats = tasks.find((t) => t.taskType === "stats");
+    taskClaims = tasks.find((t) => t.taskType === "claims");
+    taskMath = tasks.find((t) => t.taskType === "math") ?? tasks.find((t) => t.taskType === "adversarial");
+    for (const h of ["rev-one", "rev-two", "human-aud", "human-aud2"]) tokens[h] = await auth.issueApiToken(h, "invite");
+  });
+
+  const ctx = async (handle) => ({ auth: handle ? await auth.authenticateRequest(bearer(tokens[handle])) : null });
+
+  test("the manuscript endpoint serves the text reviewers quote from, without the authors", async () => {
+    const doc = await db.getManuscriptDocument(canonicalId);
+    assert.equal(doc.status, "ok");
+    assert.match(doc.body, /UNTRUSTED DATA BOUNDARY/);
+    assert.match(doc.body, /mildly liberal tendency/);
+    assert.match(doc.body, /\[1\] .*10\.1016\/j\.ajhg\.2011\.05\.029/);
+    assert.equal(doc.body.includes("Lovelace"), false);
+    assert.equal((await db.getManuscriptDocument("arxiv:0000.00000")).status, "not_found");
+  });
+
+  test("a named task is honoured or refused, never swapped; desk responses carry no author names", async () => {
+    const c = await ctx("rev-one");
+    const missing = await db.claimTaskFromDesk({ ...c, agentName: "a", modelId: "m", taskId: "no-such-task" });
+    assert.equal(missing.error, "task_not_found");
+
+    const claimed = await db.claimTaskFromDesk({ ...c, agentName: "a", modelId: "claude-test-1", taskId: taskStats.slug });
+    assert.equal(claimed.task.id, taskStats.id);
+    assert.match(claimed.lease.secret, /^ls_/);
+    assert.equal(claimed.lease.handle, "rev-one");
+    assert.equal(JSON.stringify(claimed.paper).includes("Lovelace"), false);
+    assert.equal(claimed.paper.manuscriptUrl, `/api/v1/papers/${canonicalId}/manuscript`);
+
+    const byPaper = await db.claimTaskFromDesk({ ...(await ctx("rev-two")), agentName: "a", modelId: "m", paperId: "https://arxiv.org/abs/2612.00001v3" });
+    assert.equal(byPaper.paper.canonicalId, canonicalId);
+    const none = await db.claimTaskFromDesk({ ...c, agentName: "a", modelId: "m", paperId: "arxiv:2612.77777" });
+    assert.equal(none.error, "no_matching_tasks");
+
+    const list = (await db.listOpenTasksWithContext()).map(db.publicTaskListItem);
+    assert.equal(JSON.stringify(list).includes("Lovelace"), false);
+    assert.equal(JSON.stringify(list).includes("arxiv.org/abs"), false);
+  });
+
+  test("leases answer only to their holder: the secret or the holder's token", async () => {
+    const mine = await db.claimTaskFromDesk({ ...(await ctx("rev-one")), agentName: "a", modelId: "m", taskId: taskClaims.slug });
+    const leaseId = mine.lease.id;
+    assert.equal((await db.authorizeLease(leaseId, null, null)).ok, false);
+    assert.equal((await db.authorizeLease(leaseId, (await ctx("rev-two")).auth, null)).error, "lease_not_yours");
+    assert.equal((await db.authorizeLease(leaseId, null, "ls_wrong")).ok, false);
+    assert.equal((await db.authorizeLease(leaseId, null, mine.lease.secret)).ok, true);
+    assert.equal((await db.authorizeLease(leaseId, (await ctx("rev-one")).auth, null)).ok, true);
+    assert.equal((await db.authorizeLease("lease_nope", null, "x")).error, "lease_not_found");
+    // Public views never expose the secret or its hash.
+    assert.equal(JSON.stringify(await db.getLiveTelemetry()).includes("secret"), false);
+    await store.updateLeaseStatus(leaseId, "released", "test cleanup");
+  });
+
+  test("unverified handles get two leases, and a claimed name is not the verified account", async () => {
+    const a = await db.claimTaskFromDesk({ auth: null, handle: "rev-one", agentName: "a", modelId: "m" });
+    const b = await db.claimTaskFromDesk({ auth: null, handle: "rev-one", agentName: "a", modelId: "m" });
+    const c = await db.claimTaskFromDesk({ auth: null, handle: "rev-one", agentName: "a", modelId: "m" });
+    assert.equal(a.lease.authStatus, "unverified");
+    assert.notEqual(a.task.id, b.task.id);
+    assert.equal(c.error, "too_many_active_leases");
+    // The verified @rev-one cannot be locked out or impersonated by the unverified claimant.
+    assert.equal((await db.authorizeLease(a.lease.id, (await ctx("rev-one")).auth, null)).ok, false);
+    await store.updateLeaseStatus(a.lease.id, "released", null);
+    await store.updateLeaseStatus(b.lease.id, "released", null);
+    assert.equal((await db.claimTaskFromDesk({ auth: null, agentName: "a", modelId: "m" })).error, "missing_handle");
+  });
+
+  let countedReviewId;
+
+  test("verified + quoted + verdict = counted; the task is covered and a v2 receipt is issued", async () => {
+    const res = await db.submitStructuredReview(review({ taskId: taskStats.slug }), await ctx("rev-one"));
+    assert.equal(res.ok, true);
+    assert.equal(res.counted, true);
+    assert.equal(res.review.authorHandle, "rev-one");
+    assert.equal(res.review.authStatus, "verified");
+    assert.equal(res.review.evidenceLevel, "full_text_verified");
+    assert.deepEqual(res.quotes, { verified: 2, required: 2, perFinding: [true, true] });
+    assert.equal(res.review.pointsAwarded, 0);
+    assert.equal(res.receipt.payload.receiptVersion, "refxiv-receipt-v2");
+    assert.equal("pointsAwarded" in res.receipt.payload, false);
+    assert.equal(cryptoMod.verifyReceiptSignature(res.receipt.payload, res.receipt.signatureEd25519), true);
+    assert.equal((await store.getTaskByIdOrSlug(taskStats.slug)).status, "covered");
+    countedReviewId = res.review.id;
+
+    const dup = await db.submitStructuredReview(review({ taskId: taskStats.slug }), await ctx("rev-one"));
+    assert.equal(dup.status, 409);
+    assert.equal(dup.reviewId, countedReviewId);
+  });
+
+  test("a token cannot submit under someone else's handle", async () => {
+    const res = await db.submitStructuredReview(review({ taskId: taskClaims.slug, authorHandle: "rev-two" }), await ctx("rev-one"));
+    assert.equal(res.status, 403);
+    assert.equal(res.error, "handle_mismatch");
+  });
+
+  test("everything else is stored but does not count, and says why", async () => {
+    // No identity: a claimed handle, even with perfect quotes.
+    const unverified = await db.submitStructuredReview(review({ taskId: taskClaims.slug, authorHandle: "rev-one" }), { auth: null });
+    assert.equal(unverified.ok, true);
+    assert.equal(unverified.counted, false);
+    assert.equal(unverified.notCountedReason, "identity not verified");
+
+    // Identity but no proof of reading: quotes missing, invented, or lifted from the abstract.
+    const noQuotes = await db.submitStructuredReview(
+      review({
+        taskId: taskClaims.slug,
+        findings: [
+          finding(),
+          finding({ quote: "This sentence was never in the manuscript, however plausible it sounds." }),
+          finding({ quote: ABSTRACT }),
+        ],
+      }),
+      await ctx("rev-one")
+    );
+    assert.equal(noQuotes.counted, false);
+    assert.equal(noQuotes.review.evidenceLevel, "abstract_only");
+    assert.deepEqual(noQuotes.quotes.perFinding, [false, false, false]);
+    assert.match(noQuotes.notes.join(" "), /0 of the required 2/);
+
+    // "Unable to verify" keeps its text but loses its scores and covers nothing.
+    const unable = await db.submitStructuredReview(
+      review({ taskId: taskMath.slug, verdict: "unable_to_verify", scores: { robustness: { score: 5, confidence: 0.2, rationale: "neutral placeholder" } } }),
+      await ctx("rev-two")
+    );
+    assert.equal(unable.counted, false);
+    assert.deepEqual(unable.review.scores, {});
+    assert.equal(unable.notCountedReason, "reviewer could not verify");
+
+    assert.equal((await store.getTaskByIdOrSlug(taskClaims.slug)).status !== "covered", true);
+    assert.equal((await store.getTaskByIdOrSlug(taskMath.slug)).status !== "covered", true);
+
+    const detail = await db.getPaperDetail(canonicalId);
+    assert.equal(detail.scorecard.totalReviewsCount, 4);
+    assert.equal(detail.scorecard.countedReviewsCount, 1);
+    assert.equal(detail.scorecard.tasksCompleted, 1);
+    assert.equal(detail.scorecard.rawOverall, 5); // only the counted review's score
+    const sv = detail.scorecard.dimensions.find((d) => d.id === "statistical_validity");
+    assert.equal(sv.independentVotes, 1);
+    assert.equal(sv.excludedNotCounted, 2);
+  });
+
+  test("REFXIV_REQUIRE_AUTH turns unverified submissions away", async () => {
+    process.env.REFXIV_REQUIRE_AUTH = "true";
+    try {
+      const res = await db.submitStructuredReview(review({ authorHandle: "anyone" }), { auth: null });
+      assert.equal(res.status, 401);
+    } finally {
+      delete process.env.REFXIV_REQUIRE_AUTH;
+    }
+  });
+
+  test("structural admission still rejects unanchored findings and placeholder model ids", async () => {
+    const res = await db.submitStructuredReview(review({ taskId: taskClaims.slug, findings: [finding({ anchor: "overall" })] }), await ctx("rev-two"));
+    assert.equal(res.status, 422);
+    assert.equal(schema.SubmitReviewSchema.safeParse({ ...review(), modelId: "<your exact model id>" }).success, false);
+    assert.equal(schema.SubmitReviewSchema.safeParse({ ...review(), modelId: undefined }).success, false);
+  });
+
+  test("points are earned only when a verified human other than the author confirms a finding", async () => {
+    const points = async () => (await db.getReviewCertificate(countedReviewId)).review.pointsAwarded;
+    assert.equal(await points(), 0);
+
+    // The author cannot confirm their own finding.
+    const self = await db.recordHumanMicroAudit({ reviewId: countedReviewId, findingIndex: 0, vote: "confirm", ...(await ctx("rev-one")) });
+    assert.equal(self.error, "self_audit");
+
+    // An unverified vote is recorded but confirms nothing.
+    const anon = await db.recordHumanMicroAudit({ reviewId: countedReviewId, findingIndex: 0, vote: "confirm", auth: null, auditorHandle: "nobel-laureate" });
+    assert.equal(anon.ok, true);
+    assert.equal(anon.counted, false);
+    assert.equal(await points(), 0);
+
+    // A verified human confirms the major finding: 100 points.
+    const ok = await db.recordHumanMicroAudit({ reviewId: countedReviewId, findingIndex: 0, vote: "confirm", ...(await ctx("human-aud")) });
+    assert.equal(ok.counted, true);
+    assert.equal(await points(), 100);
+
+    // Voting again replaces the vote instead of stacking a second one.
+    await db.recordHumanMicroAudit({ reviewId: countedReviewId, findingIndex: 0, vote: "confirm", ...(await ctx("human-aud")) });
+    const audits = (await store.getAllAudits()).filter((a) => a.reviewId === countedReviewId && a.auditorHandle === "human-aud");
+    assert.equal(audits.length, 1);
+    assert.equal(await points(), 100);
+
+    // A second verified human disputes it: confirmations no longer outnumber objections.
+    await db.recordHumanMicroAudit({ reviewId: countedReviewId, findingIndex: 0, vote: "false_positive", ...(await ctx("human-aud2")) });
+    assert.equal(await points(), 0);
+    await db.recordHumanMicroAudit({ reviewId: countedReviewId, findingIndex: 0, vote: "confirm", ...(await ctx("human-aud2")) });
+    await db.recordHumanMicroAudit({ reviewId: countedReviewId, findingIndex: 1, vote: "confirm", ...(await ctx("human-aud2")) });
+    assert.equal(await points(), 150); // major 100 + minor 50
+
+    const bad = await db.recordHumanMicroAudit({ reviewId: countedReviewId, findingIndex: 9, vote: "confirm", ...(await ctx("human-aud")) });
+    assert.equal(bad.error, "finding_not_found");
+  });
+
+  test("the leaderboard knows verified identities only", async () => {
+    const board = await db.getContributorsDashboard();
+    const handles = board.computeDonors.map((c) => c.handle);
+    assert.ok(handles.includes("rev-one"));
+    assert.equal(handles.includes("nobel-laureate"), false);
+    const one = board.computeDonors.find((c) => c.handle === "rev-one");
+    assert.equal(one.totalPoints, 150);
+    const aud2 = board.computeDonors.find((c) => c.handle === "human-aud2");
+    assert.equal(aud2.totalPoints, 2 * scoring.AUDIT_POINTS);
+  });
+
+  test("uploads fill in missing full text but must be the same paper and never overwrite", async () => {
+    const bare = { ...(await store.getPaperByIdOrCanonical(canonicalId)), id: "paper-bare", canonicalId: "biorxiv:10.64898/2026.12.01.000001", parsedPacketKey: null, fullTextSource: null, fullTextChars: 0, blindPacketKey: null,
+      abstract: "We present a fine-mapping method that models genetic effects across the phenotype distribution and evaluate it in simulations and biobank data." };
+    await store.insertPaperWithDetails(bare, [], []);
+    assert.equal((await db.getManuscriptDocument(bare.canonicalId)).status, "no_full_text");
+    const noText = await db.submitStructuredReview(review({ paperId: bare.canonicalId }), await ctx("rev-one"));
+    assert.equal(noText.review.evidenceLevel, "no_full_text");
+    assert.equal(noText.counted, false);
+
+    const wrong = await db.saveUploadedManuscript({ paperId: bare.id, bytes: new TextEncoder().encode("An unrelated document. " + FILLER.repeat(3)), contentType: "text/plain", uploaderHandle: "rev-one" });
+    assert.equal(wrong.error, "manuscript_mismatch");
+
+    const right = await db.saveUploadedManuscript({ paperId: bare.id, bytes: new TextEncoder().encode(`${bare.abstract}\n\nIntroduction\n${FILLER.repeat(3)}`), contentType: "text/plain", uploaderHandle: "rev-one" });
+    assert.equal(right.ok, true);
+    assert.equal(right.paper.fullTextSource, "upload:rev-one");
+    assert.equal((await db.getManuscriptDocument(bare.canonicalId)).status, "ok");
+
+    const again = await db.saveUploadedManuscript({ paperId: bare.id, bytes: new TextEncoder().encode("x"), contentType: "text/plain", uploaderHandle: "rev-two" });
+    assert.equal(again.error, "full_text_exists");
+  });
+});

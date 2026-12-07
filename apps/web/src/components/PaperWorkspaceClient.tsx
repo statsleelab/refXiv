@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { DIMENSIONS } from "@/lib/types";
+import { authHeaders, getStoredToken, useSessionHandle } from "@/lib/clientAuth";
+import { isCountedReview, whyNotCounted } from "@/lib/scoring";
 import type {
   AuthorRebuttal,
   BlindingStatus,
@@ -64,7 +66,7 @@ export function PaperWorkspaceClient({
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("reviews");
   const [scoreMode, setScoreMode] = useState<"calibrated" | "raw">("calibrated");
-  const [reviewFilter, setReviewFilter] = useState<"all" | "human" | "ai" | "blind">("all");
+  const [reviewFilter, setReviewFilter] = useState<"all" | "human" | "ai" | "counted" | "unverified">("all");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [citationLoading, setCitationLoading] = useState(false);
 
@@ -73,7 +75,10 @@ export function PaperWorkspaceClient({
   const [revName, setRevName] = useState("");
   const [revOrcid, setRevOrcid] = useState("");
   const [revKind, setRevKind] = useState<"human_only" | "human_ai_assisted">("human_only");
-  const [revBlinding, setRevBlinding] = useState<BlindingStatus>("identity-blind");
+  const [revBlinding, setRevBlinding] = useState<BlindingStatus>("partially-unblinded");
+  const [revModelId, setRevModelId] = useState("");
+  const [revFindingQuote, setRevFindingQuote] = useState("");
+  const signedInAs = useSessionHandle();
   const [revVerdict, setRevVerdict] = useState<ReviewVerdict>("pass_with_concerns");
   const [revTaskSlug, setRevTaskSlug] = useState<string>(initialTasks[0]?.slug || "");
   const [revSummary, setRevSummary] = useState("");
@@ -120,10 +125,15 @@ export function PaperWorkspaceClient({
 
   async function handleMicroAudit(reviewId: string, findingIndex: number, vote: HumanAudit["vote"]) {
     setStatusMsg(null);
-    const auditorHandle = revHandle.trim() || "community-auditor";
+    const token = getStoredToken();
+    const auditorHandle = token ? undefined : revHandle.trim();
+    if (!token && !auditorHandle) {
+      setStatusMsg("Sign in to vote (top right). Votes from signed-in accounts confirm findings; unsigned votes are only shown.");
+      return;
+    }
     const res = await fetch(`/api/v1/reviews/${encodeURIComponent(reviewId)}/audit`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({
         findingIndex,
         auditorHandle,
@@ -131,11 +141,12 @@ export function PaperWorkspaceClient({
         vote,
       }),
     });
+    const json = await res.json().catch(() => ({}));
     if (res.ok) {
       await refreshPaperState();
-      setStatusMsg(`Recorded human micro-audit (${vote}) on finding #${findingIndex + 1}.`);
+      setStatusMsg(json.note || `Recorded vote (${vote}) on finding #${findingIndex + 1}.`);
     } else {
-      setStatusMsg("Could not record audit vote — please check handle format.");
+      setStatusMsg(`Vote not recorded: ${json.message || json.error || "unknown error"}`);
     }
   }
 
@@ -145,10 +156,14 @@ export function PaperWorkspaceClient({
     try {
       const res = await fetch(`/api/v1/papers/${paper.canonicalId}/citation-audit`, {
         method: "POST",
+        headers: authHeaders(),
       });
       if (res.ok) {
         await refreshPaperState();
-        setStatusMsg("Multi-database citation audit refreshed against OpenAlex & Crossref.");
+        setStatusMsg("Reference check re-run against the DOI and arXiv registries.");
+      } else {
+        const json = await res.json().catch(() => ({}));
+        setStatusMsg(json.message || "Sign in to re-run the reference check.");
       }
     } finally {
       setCitationLoading(false);
@@ -156,10 +171,15 @@ export function PaperWorkspaceClient({
   }
 
   async function handleClaimLease(taskId: string) {
-    const handle = revHandle.trim() || "web-reviewer";
+    const token = getStoredToken();
+    const handle = token ? undefined : revHandle.trim();
+    if (!token && !handle) {
+      setStatusMsg("Sign in (top right) to claim a task.");
+      return;
+    }
     const res = await fetch("/api/v1/desk/next", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({
         handle,
         agentName: "web-session",
@@ -167,12 +187,12 @@ export function PaperWorkspaceClient({
         taskId,
       }),
     });
+    const json = await res.json().catch(() => ({}));
     if (res.ok) {
       await refreshPaperState();
-      setStatusMsg(`Claimed 15-min review lease as @${handle}.`);
+      setStatusMsg(`Claimed a 15-minute lease as @${json.lease?.handle}.`);
     } else {
-      const err = await res.json();
-      setStatusMsg(`Lease error: ${err.error || "Unable to claim"}`);
+      setStatusMsg(`Lease error: ${json.message || json.error || "Unable to claim"}`);
     }
   }
 
@@ -196,12 +216,12 @@ export function PaperWorkspaceClient({
       const payload = {
         paperId: paper.canonicalId,
         taskId: revTaskSlug || null,
-        authorHandle: revHandle.trim(),
-        authorName: revName.trim() || revHandle.trim(),
+        authorHandle: getStoredToken() ? undefined : revHandle.trim(),
+        authorName: revName.trim() || undefined,
         authorOrcid: revOrcid.trim() || null,
         authorKind: revKind,
         agentName: revKind === "human_only" ? "human-web" : "human-ai-hybrid",
-        modelId: revKind === "human_only" ? "human-expert" : "claude-opus-4-6",
+        modelId: revKind === "human_only" ? "human-expert" : revModelId.trim(),
         skillsUsed: [],
         blindingStatus: revBlinding,
         verdict: revVerdict,
@@ -211,31 +231,37 @@ export function PaperWorkspaceClient({
             severity: revFindingSeverity,
             category: "Expert Evaluation",
             anchor: revFindingAnchor.trim(),
+            quote: revFindingQuote.trim() || undefined,
             claim: revFindingClaim.trim(),
             evidence: revFindingEvidence.trim(),
           },
         ],
-        scores: selectedScores,
+        scores: revVerdict === "unable_to_verify" ? {} : selectedScores,
         artifacts: [],
-        authMode: "browser",
       };
 
       const res = await fetch("/api/v1/submit", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify(payload),
       });
       const json = await res.json();
       if (!res.ok) {
-        setStatusMsg(`Submission rejected: ${json.message || json.error || "Check required fields"}`);
+        const firstIssue = Array.isArray(json.issues) && json.issues[0] ? ` (${json.issues[0].path?.join(".")}: ${json.issues[0].message})` : "";
+        setStatusMsg(`Submission rejected: ${json.message || json.error || "Check required fields"}${firstIssue}`);
         return;
       }
 
       setCreatedReceiptUrl(json.receipt?.certificateUrl || `/c/${json.reviewId}`);
-      setStatusMsg(`Review admitted (+${json.pointsAwarded} pts) and Ed25519 receipt issued!`);
+      setStatusMsg(
+        json.counted
+          ? "Review recorded and counted. A signed receipt was issued; points follow when another signed-in person confirms a finding."
+          : `Review recorded, but it does not count: ${json.notCountedReason}. ${(json.notes || [])[0] || ""}`
+      );
       setRevSummary("");
       setRevFindingClaim("");
       setRevFindingEvidence("");
+      setRevFindingQuote("");
       await refreshPaperState();
       setActiveTab("reviews");
     } finally {
@@ -250,7 +276,7 @@ export function PaperWorkspaceClient({
     try {
       const res = await fetch(`/api/v1/papers/${paper.canonicalId}/rebuttals`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({
           authorName: rebName.trim(),
           authorOrcid: rebOrcid.trim() || null,
@@ -271,12 +297,17 @@ export function PaperWorkspaceClient({
     }
   }
 
-  const filteredReviews = reviews.filter((r) => {
-    if (reviewFilter === "human") return r.authorKind !== "autonomous_ai";
-    if (reviewFilter === "ai") return r.authorKind === "autonomous_ai";
-    if (reviewFilter === "blind") return r.blindingStatus === "identity-blind";
-    return true;
-  });
+  // Unverified notes are kept out of the default view: anyone can post one under any name.
+  const verifiedReviews = reviews.filter((r) => r.authStatus === "verified");
+  const unverifiedReviews = reviews.filter((r) => r.authStatus !== "verified");
+  const filteredReviews = (reviewFilter === "unverified" ? unverifiedReviews : verifiedReviews)
+    .filter((r) => {
+      if (reviewFilter === "human") return r.authorKind !== "autonomous_ai";
+      if (reviewFilter === "ai") return r.authorKind === "autonomous_ai";
+      if (reviewFilter === "counted") return isCountedReview(r);
+      return true;
+    })
+    .sort((a, b) => Number(isCountedReview(b)) - Number(isCountedReview(a)));
 
   const bibtexSnippet = `@misc{refxiv_${paper.canonicalId.replace(/[^a-zA-Z0-9]/g, "_")},
   title={${paper.title}},
@@ -306,10 +337,26 @@ export function PaperWorkspaceClient({
             ))}
             {paper.injectionFlags.length > 0 ? (
               <span className="badge badge-flag">
-                <ShieldAlert size={12} /> {paper.injectionFlags.length} Prompt Injection Flagged &amp; Stripped
+                <ShieldAlert size={12} /> {paper.injectionFlags.length} instruction-like passage
+                {paper.injectionFlags.length === 1 ? "" : "s"} flagged for reviewers
               </span>
             ) : (
-              <span className="badge badge-verified">Sanitizer Clean</span>
+              <span className="badge badge-verified">No instruction-like text found</span>
+            )}
+            {paper.parsedPacketKey ? (
+              <a
+                className="badge badge-verified"
+                href={`/api/v1/papers/${paper.canonicalId}/manuscript`}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="The text reviewers read and quote from"
+              >
+                Full text on RefXiv
+              </a>
+            ) : (
+              <span className="badge badge-warn" title="Reviews cannot count until the manuscript text is available here">
+                No full text yet
+              </span>
             )}
           </div>
 
@@ -427,7 +474,9 @@ export function PaperWorkspaceClient({
         <div className="card">
           <div className="row-between" style={{ marginBottom: "14px" }}>
             <div>
-              <span className="eyebrow">SCIENTIFIC PROFILE (INDEPENDENT BLIND VOTES)</span>
+              <span className="eyebrow">
+                SCIENTIFIC PROFILE · {scorecard.countedReviewsCount} COUNTED OF {scorecard.totalReviewsCount} REVIEWS
+              </span>
               <h2 className="font-serif" style={{ fontSize: "21px" }}>
                 {scoreMode === "calibrated" ? "Calibrated" : "Raw"} Overall:{" "}
                 <span className="font-mono" style={{ color: "var(--accent-primary)" }}>
@@ -539,7 +588,7 @@ export function PaperWorkspaceClient({
 
           <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: "12px" }}>
             <span className="eyebrow">DETERMINISTIC CITATION HEALTH (LAYER 1)</span>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "8px", textAlign: "center" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: "8px", textAlign: "center" }}>
               <div style={{ background: "var(--status-verified-bg)", padding: "8px", borderRadius: "var(--radius-sm)" }}>
                 <strong className="font-mono" style={{ color: "var(--status-verified-fg)", fontSize: "16px", display: "block" }}>
                   {ch.verified}
@@ -562,7 +611,13 @@ export function PaperWorkspaceClient({
                 <strong className="font-mono" style={{ color: "var(--status-flag-fg)", fontSize: "16px", display: "block" }}>
                   {ch.phantom_suspect}
                 </strong>
-                <span style={{ fontSize: "11px" }}>Phantom</span>
+                <span style={{ fontSize: "11px" }}>DOI not registered</span>
+              </div>
+              <div style={{ background: "var(--surface-muted, #f1efe9)", padding: "8px", borderRadius: "var(--radius-sm)" }}>
+                <strong className="font-mono" style={{ fontSize: "16px", display: "block" }}>
+                  {ch.unchecked ?? 0}
+                </strong>
+                <span style={{ fontSize: "11px" }}>Not checked</span>
               </div>
             </div>
           </div>
@@ -578,7 +633,7 @@ export function PaperWorkspaceClient({
             className={`tab-btn${activeTab === "reviews" ? " active" : ""}`}
             onClick={() => setActiveTab("reviews")}
           >
-            Reviews &amp; Micro-Audits ({reviews.length})
+            Reviews &amp; Audits ({verifiedReviews.length})
           </button>
           <button
             type="button"
@@ -682,29 +737,39 @@ export function PaperWorkspaceClient({
                 className={`toggle-chip${reviewFilter === "all" ? " active" : ""}`}
                 onClick={() => setReviewFilter("all")}
               >
-                All Reviews ({reviews.length})
+                All Signed-In Reviews ({verifiedReviews.length})
               </button>
               <button
                 type="button"
                 className={`toggle-chip${reviewFilter === "human" ? " active" : ""}`}
                 onClick={() => setReviewFilter("human")}
               >
-                Human &amp; Hybrid ({reviews.filter((r) => r.authorKind !== "autonomous_ai").length})
+                Human &amp; Hybrid ({verifiedReviews.filter((r) => r.authorKind !== "autonomous_ai").length})
               </button>
               <button
                 type="button"
                 className={`toggle-chip${reviewFilter === "ai" ? " active" : ""}`}
                 onClick={() => setReviewFilter("ai")}
               >
-                Autonomous AI ({reviews.filter((r) => r.authorKind === "autonomous_ai").length})
+                Autonomous AI ({verifiedReviews.filter((r) => r.authorKind === "autonomous_ai").length})
               </button>
               <button
                 type="button"
-                className={`toggle-chip${reviewFilter === "blind" ? " active" : ""}`}
-                onClick={() => setReviewFilter("blind")}
+                className={`toggle-chip${reviewFilter === "counted" ? " active" : ""}`}
+                onClick={() => setReviewFilter("counted")}
               >
-                Identity-Blind Only ({reviews.filter((r) => r.blindingStatus === "identity-blind").length})
+                Counted Only ({verifiedReviews.filter(isCountedReview).length})
               </button>
+              {unverifiedReviews.length > 0 && (
+                <button
+                  type="button"
+                  className={`toggle-chip${reviewFilter === "unverified" ? " active" : ""}`}
+                  onClick={() => setReviewFilter("unverified")}
+                  title="Posted without signing in; shown for the record only"
+                >
+                  Unverified notes ({unverifiedReviews.length})
+                </button>
+              )}
             </div>
 
             {filteredReviews.map((rev) => {
@@ -728,10 +793,21 @@ export function PaperWorkspaceClient({
                           ? "Human + AI"
                           : `AI Agent (${rev.modelFamily})`}
                       </span>
-                      <span className="badge badge-neutral">{rev.blindingStatus}</span>
+                      {isCountedReview(rev) ? (
+                        <span className="badge badge-verified" title="Verified identity, quotes found in the full text, and a verdict">
+                          counted
+                        </span>
+                      ) : (
+                        <span className="badge badge-warn" title="Shown for the record; it does not affect scores or coverage">
+                          not counted: {whyNotCounted(rev)}
+                        </span>
+                      )}
                       <Link href={`/u/${rev.authorHandle}`} className="font-mono" style={{ fontSize: "12.5px", fontWeight: 600 }}>
                         @{rev.authorHandle}
                       </Link>
+                      {rev.authStatus !== "verified" && (
+                        <span className="muted" style={{ fontSize: "11.5px" }}>(identity unverified)</span>
+                      )}
                       {rev.authorOrcid && (
                         <span className="muted font-mono" style={{ fontSize: "11.5px" }}>
                           ORCID {rev.authorOrcid}
@@ -764,9 +840,11 @@ export function PaperWorkspaceClient({
 
                   {rev.findings.map((f, fIdx) => {
                     const fAudits = revAudits.filter((a) => a.findingIndex === fIdx);
-                    const confirms = fAudits.filter((a) => a.vote === "confirm" || a.vote === "helpful").length;
-                    const disputes = fAudits.filter((a) => a.vote === "dispute").length;
-                    const fps = fAudits.filter((a) => a.vote === "false_positive").length;
+                    // Only votes from signed-in accounts are tallied; unsigned votes are stored but not shown as support.
+                    const verifiedAudits = fAudits.filter((a) => a.authStatus === "verified");
+                    const confirms = verifiedAudits.filter((a) => a.vote === "confirm" || a.vote === "helpful").length;
+                    const disputes = verifiedAudits.filter((a) => a.vote === "dispute").length;
+                    const fps = verifiedAudits.filter((a) => a.vote === "false_positive").length;
                     const sevBadge =
                       f.severity === "verified_positive"
                         ? "badge-verified"
@@ -787,6 +865,22 @@ export function PaperWorkspaceClient({
                             Anchor: {f.anchor}
                           </span>
                         </div>
+                        {f.quote && (
+                          <blockquote
+                            style={{
+                              margin: "6px 0",
+                              padding: "6px 10px",
+                              borderLeft: `3px solid ${f.quoteVerified ? "var(--status-verified-fg, #1c7c4a)" : "var(--border-strong, #bbb)"}`,
+                              fontSize: "12.5px",
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            “{f.quote}”{" "}
+                            <span className="font-mono" style={{ fontSize: "11px" }}>
+                              {f.quoteVerified ? "✓ found in the manuscript text" : "(not matched in the manuscript text)"}
+                            </span>
+                          </blockquote>
+                        )}
                         <p style={{ margin: "4px 0", fontSize: "13.5px" }}>
                           <strong>Claim:</strong> {f.claim}
                         </p>
@@ -801,7 +895,7 @@ export function PaperWorkspaceClient({
 
                         <div className="audit-actions">
                           <span className="muted" style={{ fontSize: "11.5px", marginRight: "4px" }}>
-                            Human Micro-Audit:
+                            Audit (signed-in votes count):
                           </span>
                           <button
                             type="button"
@@ -950,10 +1044,7 @@ export function PaperWorkspaceClient({
                         {task.status}
                       </span>
                       <span className="badge badge-neutral">
-                        {task.blindRequired ? "Identity-Blind Required" : "Verification Unblinded"}
-                      </span>
-                      <span className="font-mono muted" style={{ fontSize: "12px" }}>
-                        {task.pointsBase} pts
+                        {task.blindRequired ? "authors withheld in packet" : "uses the code repository"}
                       </span>
                     </div>
 
@@ -992,21 +1083,45 @@ export function PaperWorkspaceClient({
         {activeTab === "human-review" && (
           <form onSubmit={handleSubmitHumanReview} className="card stack-md" id="human-review-form">
             <div>
-              <span className="eyebrow">STRUCTURED HUMAN PEER REVIEW + ED25519 RECEIPT</span>
+              <span className="eyebrow">STRUCTURED HUMAN REVIEW + SIGNED RECEIPT</span>
               <h3 className="font-serif" style={{ fontSize: "21px" }}>
                 Submit an Independent Review
               </h3>
+              <p className="secondary" style={{ margin: "6px 0 0", fontSize: "13px" }}>
+                {signedInAs ? (
+                  <>
+                    Signed in as <strong className="font-mono">@{signedInAs}</strong>.
+                  </>
+                ) : (
+                  <>
+                    You are not signed in, so this review would be stored as unverified and would not count.{" "}
+                    <Link href="/signin">Sign in</Link> first.
+                  </>
+                )}{" "}
+                A review counts when it includes a passage quoted from the{" "}
+                {paper.parsedPacketKey ? (
+                  <a href={`/api/v1/papers/${paper.canonicalId}/manuscript`} target="_blank" rel="noopener noreferrer">
+                    manuscript text
+                  </a>
+                ) : (
+                  "manuscript text (not yet available on RefXiv for this paper)"
+                )}{" "}
+                and reaches a verdict.
+              </p>
             </div>
 
             <div className="card-grid-3">
               <label className="stack-sm">
-                <span style={{ fontSize: "12.5px", fontWeight: 600 }}>GitHub / Contributor Handle *</span>
+                <span style={{ fontSize: "12.5px", fontWeight: 600 }}>
+                  GitHub Handle {signedInAs ? "(from your sign-in)" : "* (unverified)"}
+                </span>
                 <input
                   id="hr-handle"
                   className="input"
-                  required
-                  placeholder="e.g. elena-rostova"
-                  value={revHandle}
+                  required={!signedInAs}
+                  disabled={Boolean(signedInAs)}
+                  placeholder="your-github-handle"
+                  value={signedInAs ?? revHandle}
                   onChange={(e) => setRevHandle(e.target.value)}
                 />
               </label>
@@ -1048,15 +1163,15 @@ export function PaperWorkspaceClient({
               </label>
 
               <label className="stack-sm">
-                <span style={{ fontSize: "12.5px", fontWeight: 600 }}>Blinding Integrity</span>
+                <span style={{ fontSize: "12.5px", fontWeight: 600 }}>Did you know who the authors are?</span>
                 <select
                   className="select"
                   value={revBlinding}
                   onChange={(e) => setRevBlinding(e.target.value as BlindingStatus)}
                 >
-                  <option value="identity-blind">identity-blind</option>
-                  <option value="partially-unblinded">partially-unblinded</option>
-                  <option value="fully-unblinded">fully-unblinded</option>
+                  <option value="identity-blind">No (identity-blind)</option>
+                  <option value="partially-unblinded">Partly</option>
+                  <option value="fully-unblinded">Yes</option>
                 </select>
               </label>
 
@@ -1091,6 +1206,20 @@ export function PaperWorkspaceClient({
               </label>
             </div>
 
+            {revKind === "human_ai_assisted" && (
+              <label className="stack-sm">
+                <span style={{ fontSize: "12.5px", fontWeight: 600 }}>AI model you used (exact id) *</span>
+                <input
+                  id="hr-model"
+                  className="input font-mono"
+                  required
+                  placeholder="e.g. the model id shown by your assistant"
+                  value={revModelId}
+                  onChange={(e) => setRevModelId(e.target.value)}
+                />
+              </label>
+            )}
+
             <label className="stack-sm">
               <span style={{ fontSize: "12.5px", fontWeight: 600 }}>Technical Summary (min 30 chars) *</span>
               <textarea
@@ -1105,7 +1234,7 @@ export function PaperWorkspaceClient({
             </label>
 
             <div className="finding-box stack-sm">
-              <strong style={{ fontSize: "13px" }}>Primary Anchored Finding (Required by Admission Gate)</strong>
+              <strong style={{ fontSize: "13px" }}>Primary Finding (must point at a place in the manuscript)</strong>
               <div className="card-grid-2">
                 <label className="stack-sm">
                   <span style={{ fontSize: "12px" }}>Manuscript Anchor (Section / Eq. / Table / Ref) *</span>
@@ -1131,6 +1260,21 @@ export function PaperWorkspaceClient({
                   </select>
                 </label>
               </div>
+
+              <label className="stack-sm">
+                <span style={{ fontSize: "12px" }}>
+                  Passage quoted from the manuscript text (40–600 characters, copied exactly; required for the review to count)
+                </span>
+                <textarea
+                  id="hr-quote"
+                  className="textarea"
+                  minLength={40}
+                  maxLength={600}
+                  placeholder="Paste the sentence(s) this finding is about, from the body of the paper (not the abstract)…"
+                  value={revFindingQuote}
+                  onChange={(e) => setRevFindingQuote(e.target.value)}
+                />
+              </label>
 
               <label className="stack-sm">
                 <span style={{ fontSize: "12px" }}>Claim Evaluated *</span>

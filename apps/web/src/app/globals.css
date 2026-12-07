@@ -159,7 +159,7 @@ pre,
 .main-nav {
   display: flex;
   align-items: center;
-  gap: 15px;
+  gap: 13px;
   flex-wrap: wrap;
 }
 
@@ -901,7 +901,7 @@ main,
 }
 
 /* Responsive */
-@media (max-width: 1320px) {
+@media (max-width: 1480px) {
   .brand-tagline {
     display: none;
   }

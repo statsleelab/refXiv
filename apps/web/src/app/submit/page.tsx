@@ -4,7 +4,7 @@ import { SubmitPreprintClient } from "@/components/SubmitPreprintClient";
 export const metadata: Metadata = {
   title: "Submit a Preprint",
   description:
-    "Queue any arXiv, bioRxiv, medRxiv, OpenReview, or DOI preprint for deterministic citation auditing, identity-blind redaction, and distributed peer review.",
+    "Add an arXiv, bioRxiv, medRxiv, or DOI preprint: RefXiv fetches its full text, checks its reference list, and opens review tasks.",
 };
 
 export default function SubmitPage() {
@@ -17,9 +17,11 @@ export default function SubmitPage() {
             Submit or Queue a Preprint
           </h1>
           <p className="secondary" style={{ margin: "6px 0 0", maxWidth: "740px" }}>
-            Paste any arXiv ID, bioRxiv/medRxiv DOI, or manuscript URL. RefXiv resolves live metadata,
-            scans for prompt injections, creates an identity-blind packet, audits citations across scholarly
-            databases, and decomposes adaptive review tasks automatically.
+            Paste an arXiv ID, a bioRxiv/medRxiv DOI, or the preprint&apos;s URL. RefXiv fetches the metadata and
+            the full text (with the author block removed), flags instruction-like passages for reviewers,
+            checks the reference list against the DOI and arXiv registries, and opens review tasks. If the
+            source does not serve full text to RefXiv, the paper is listed but reviews cannot count until
+            the manuscript is uploaded.
           </p>
         </div>
       </section>

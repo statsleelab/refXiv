@@ -1,18 +1,31 @@
-import { getPaperDetail, recordAuthorRebuttal, rerunCitationAuditForPaper } from "@/lib/db";
+import { authenticateRequest, isAdminRequest } from "@/lib/auth";
+import {
+  getManuscriptDocument,
+  getPaperDetail,
+  recordAuthorRebuttal,
+  rerunCitationAuditForPaper,
+  saveUploadedManuscript,
+} from "@/lib/db";
+import { fail, json, limited, preflight } from "@/lib/http";
 import { RebuttalSchema } from "@/lib/schema";
+import { isCountedReview, whyNotCounted } from "@/lib/scoring";
 import { NextResponse, type NextRequest } from "next/server";
 
 export const dynamic = "force-dynamic";
+export const OPTIONS = preflight;
 
 function parsePaperSlug(slugParts: string[]): {
   paperIdentifier: string;
-  action: "detail" | "citation-audit" | "rebuttals" | "badge";
+  action: "detail" | "citation-audit" | "rebuttals" | "badge" | "manuscript";
   formatOverride?: "json" | "md";
 } {
   const joined = slugParts.map((s) => decodeURIComponent(s)).join("/");
 
   if (joined.endsWith("/citation-audit")) {
     return { paperIdentifier: joined.slice(0, -"/citation-audit".length), action: "citation-audit" };
+  }
+  if (joined.endsWith("/manuscript")) {
+    return { paperIdentifier: joined.slice(0, -"/manuscript".length), action: "manuscript" };
   }
   if (joined.endsWith("/rebuttals")) {
     return { paperIdentifier: joined.slice(0, -"/rebuttals".length), action: "rebuttals" };
@@ -36,6 +49,28 @@ export async function GET(
 ) {
   const { slug } = await context.params;
   const { paperIdentifier, action, formatOverride } = parsePaperSlug(slug);
+
+  if (action === "manuscript") {
+    const doc = await getManuscriptDocument(paperIdentifier);
+    if (doc.status === "not_found") return fail(404, "paper_not_found", `Paper '${paperIdentifier}' not found.`);
+    if (doc.status === "no_full_text") {
+      return fail(
+        404,
+        "no_full_text",
+        "RefXiv has no full text for this paper (the source did not serve it to automated clients). A verified contributor can upload the manuscript with PUT to this URL. Until then, reviews of this paper cannot count.",
+        { canonicalId: doc.paper.canonicalId }
+      );
+    }
+    return new Response(doc.body, {
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+        "x-robots-tag": "noindex",
+      },
+    });
+  }
+
   const detail = await getPaperDetail(paperIdentifier);
 
   if (!detail) {
@@ -75,6 +110,8 @@ export async function GET(
       `- **Code Repository**: ${paper.codeUrl || "None"}`,
       `- **Calibrated Quality Score**: ${scorecard.calibratedOverall ?? "Pending"} / 10 (Raw: ${scorecard.rawOverall ?? "Pending"}, Empirical Bayes: ${scorecard.empiricalBayesRankScore ?? "Pending"})`,
       `- **Verification Coverage**: ${scorecard.coveragePercent}% (${scorecard.tasksCompleted}/${scorecard.tasksTotal} tasks)`,
+      `- **Reviews**: ${scorecard.countedReviewsCount} counted of ${scorecard.totalReviewsCount} submitted (counted = verified identity + quotes checked against the full text + a verdict)`,
+      `- **Full text on RefXiv**: ${paper.parsedPacketKey ? `yes (${paper.fullTextSource}, ${paper.fullTextChars} chars)` : "no"}`,
       `- **Citation Health**: ${paper.citationHealth.verified}/${paper.citationHealth.total} Verified · ${paper.citationHealth.mismatch} Mismatch · ${paper.citationHealth.retracted} Retracted · ${paper.citationHealth.phantom_suspect} Phantom Suspect`,
       "",
       "## 9-Dimension Profile",
@@ -88,11 +125,16 @@ export async function GET(
         .filter((c) => c.status !== "verified")
         .map((c) => `- [${c.refIndex}] **${c.status.toUpperCase()}**: ${c.rawText} (${String(c.evidence.note ?? "")})`),
       "",
-      `## Independent Reviews (${reviews.length})`,
+      `## Reviews (${reviews.length})`,
       ...reviews.map(
         (r) =>
-          `### ${r.id} — @${r.authorHandle} (${r.authorKind}, ${r.modelId}, ${r.blindingStatus}) — Verdict: ${r.verdict}\n${r.summary}\n${r.findings
-            .map((f) => `- **[${f.severity.toUpperCase()}] (${f.anchor})**: ${f.claim} — *Evidence*: ${f.evidence}`)
+          `### ${r.id} — @${r.authorHandle} [identity ${r.authStatus}] (${r.authorKind}, ${r.modelId}) — Verdict: ${r.verdict} — ${
+            isCountedReview(r) ? "COUNTED" : `not counted: ${whyNotCounted(r)}`
+          }\n${r.summary}\n${r.findings
+            .map(
+              (f) =>
+                `- **[${f.severity.toUpperCase()}] (${f.anchor})**${f.quoteVerified ? " [quote verified]" : ""}: ${f.claim} — *Evidence*: ${f.evidence}`
+            )
             .join("\n")}`
       ),
       ...(rebuttals.length > 0
@@ -117,6 +159,35 @@ export async function GET(
   });
 }
 
+export async function PUT(
+  req: NextRequest,
+  context: { params: Promise<{ slug: string[] }> }
+) {
+  const { slug } = await context.params;
+  const { paperIdentifier, action } = parsePaperSlug(slug);
+  if (action !== "manuscript") return fail(405, "method_not_allowed", "PUT is only supported on /manuscript.");
+
+  const auth = await authenticateRequest(req);
+  if (!auth) return fail(401, "authentication_required", "Uploading a manuscript requires an API token.");
+  const over = limited(req, "manuscript-upload", 10, 3_600_000, auth.handle);
+  if (over) return over;
+
+  const declared = Number(req.headers.get("content-length") || 0);
+  if (declared > 25 * 1024 * 1024) return fail(413, "body_too_large", "Manuscript uploads are limited to 25 MB.");
+  const bytes = new Uint8Array(await req.arrayBuffer());
+  if (bytes.byteLength === 0) return fail(400, "empty_body", "Send the manuscript (PDF, JATS XML, HTML, or plain text) as the request body.");
+  if (bytes.byteLength > 25 * 1024 * 1024) return fail(413, "body_too_large", "Manuscript uploads are limited to 25 MB.");
+
+  const res = await saveUploadedManuscript({
+    paperId: paperIdentifier,
+    bytes,
+    contentType: (req.headers.get("content-type") || "").toLowerCase(),
+    uploaderHandle: auth.handle,
+  });
+  if (!res.ok) return fail(res.status, res.error, res.message);
+  return json({ ok: true, canonicalId: res.paper.canonicalId, chars: res.chars, references: res.references, source: res.paper.fullTextSource }, 201);
+}
+
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ slug: string[] }> }
@@ -125,6 +196,13 @@ export async function POST(
   const { paperIdentifier, action } = parsePaperSlug(slug);
 
   if (action === "citation-audit") {
+    // Re-running the audit fans out to external APIs and rewrites stored results.
+    const auth = await authenticateRequest(req);
+    if (!auth && !isAdminRequest(req)) {
+      return fail(401, "authentication_required", "Sign in to re-run the citation audit.");
+    }
+    const over = limited(req, "citation-rerun", 6, 3_600_000, auth?.handle);
+    if (over) return over;
     const res = await rerunCitationAuditForPaper(paperIdentifier);
     if (!res) {
       return NextResponse.json({ error: "paper_not_found" }, { status: 404 });
@@ -134,6 +212,11 @@ export async function POST(
 
   if (action === "rebuttals") {
     try {
+      // A response posted "as the author" has to come from an identified account.
+      const auth = await authenticateRequest(req);
+      if (!auth) return fail(401, "authentication_required", "Sign in to post an author response.");
+      const over = limited(req, "rebuttal", 10, 3_600_000, auth.handle);
+      if (over) return over;
       const body = await req.json();
       const parsed = RebuttalSchema.safeParse(body);
       if (!parsed.success) {
@@ -143,7 +226,7 @@ export async function POST(
         paperId: paperIdentifier,
         reviewId: parsed.data.reviewId,
         authorName: parsed.data.authorName,
-        authorHandle: parsed.data.authorHandle,
+        authorHandle: auth.handle,
         authorOrcid: parsed.data.authorOrcid || null,
         responseMd: parsed.data.responseMd,
         linkedVersion: parsed.data.linkedVersion,

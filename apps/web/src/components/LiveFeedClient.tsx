@@ -44,7 +44,9 @@ export function LiveFeedClient({ initialData }: { initialData: LiveState }) {
     try {
       const res = await fetch("/api/v1/archive/export", { method: "POST" });
       const json = await res.json();
-      if (json.batch) {
+      if (res.status === 403) {
+        setNotice("Sealing an archive batch is an operator action (it needs the operator token); it runs on a schedule.");
+      } else if (json.batch) {
         setNotice(`Committed Archive Batch #${json.batch.batchSeq} (${json.batch.reviewCount} reviews, Merkle ${json.batch.merkleRoot.slice(0, 14)}...).`);
       } else {
         setNotice(json.message || "No unbatched reviews pending.");

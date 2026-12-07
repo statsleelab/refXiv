@@ -37,17 +37,22 @@
       const data = await res.json();
       const sc = data.scorecard || {};
       const ch = data.paper?.citationHealth || {};
-      const score = sc.calibratedOverall != null ? `${sc.calibratedOverall.toFixed(1)}/10` : "Pending";
-      const cov = sc.coveragePercent != null ? `${sc.coveragePercent}%` : "0%";
-      const flags = (ch.phantom_suspect || 0) + (ch.retracted || 0);
+      // Scores come from counted reviews only (verified identity + quotes checked against the full text).
+      const counted = Number(sc.countedReviewsCount || 0);
+      const score =
+        sc.calibratedOverall != null && counted > 0
+          ? `${Number(sc.calibratedOverall).toFixed(1)}/10 from ${counted} counted review${counted === 1 ? "" : "s"}`
+          : "no counted reviews yet";
+      const cov = sc.coveragePercent != null ? `${Number(sc.coveragePercent)}%` : "0%";
+      const flags = Number(ch.phantom_suspect || 0) + Number(ch.retracted || 0);
 
       bar.innerHTML = `
         <div class="refxiv-left">
           <strong>RefXiv</strong>
-          <span class="refxiv-pill">Quality: ${score}</span>
+          <span class="refxiv-pill">Reviews: ${score}</span>
           <span class="refxiv-pill">Coverage: ${cov}</span>
           <span class="refxiv-pill ${flags > 0 ? "flag" : "ok"}">
-            ${flags > 0 ? `⚠ ${flags} Flagged Refs` : `✓ ${ch.verified || 0}/${ch.total || 0} Refs Verified`}
+            ${flags > 0 ? `${flags} reference(s) need a look` : `${Number(ch.verified || 0)}/${Number(ch.total || 0)} references resolved`}
           </span>
         </div>
         <a href="${API_ORIGIN}/paper/${canonicalId}" target="_blank" rel="noopener">Open Full RefXiv Audit →</a>

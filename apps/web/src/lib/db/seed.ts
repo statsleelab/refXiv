@@ -106,6 +106,10 @@ function makeSignedReview(params: {
     scores: params.scores,
     artifacts: params.artifacts ?? [],
     authMode: params.authorKind === "human_only" ? "browser" : "ssh-ed25519",
+    // Demo fixtures only: synthetic rows are marked as counted so the demo UI has data to render.
+    authStatus: "verified",
+    evidenceLevel: "full_text_verified",
+    quotesVerified: 0,
     sshSignature: null,
     receiptId,
     receiptPayload,
@@ -776,6 +780,8 @@ export function buildInitialSeedBundle(): SeedBundle {
       ...p,
       blindPacketKey: blindKey,
       parsedPacketKey: null,
+      fullTextSource: null,
+      fullTextChars: 0,
       citationHealth: citationHealthByPaper.get(p.id) ?? {
         total: 0,
         verified: 0,
@@ -2190,7 +2196,7 @@ export function buildInitialSeedBundle(): SeedBundle {
   });
 
   // Human Micro-Audits across AI findings so Benchmark Precision / FP stats reflect realistic evaluation!
-  const audits: HumanAudit[] = [
+  const auditRows: Array<Omit<HumanAudit, "authStatus">> = [
     // Claude findings — high precision
     { id: "aud_01", reviewId: "rev_prs_03", findingIndex: 0, auditorHandle: "elena-rostova", auditorOrcid: "0000-0003-1145-7721", vote: "confirm", evidenceNote: "Verified sample splits independently.", createdAt: daysAgo(2) },
     { id: "aud_02", reviewId: "rev_prs_03", findingIndex: 1, auditorHandle: "statsleelab", auditorOrcid: "0000-0002-4182-1940", vote: "confirm", evidenceNote: "Accurate observation for 90:10 mixture.", createdAt: daysAgo(2) },
@@ -2225,6 +2231,8 @@ export function buildInitialSeedBundle(): SeedBundle {
     { id: "aud_23", reviewId: "rev_qldpc_01", findingIndex: 0, auditorHandle: "elena-rostova", auditorOrcid: "0000-0003-1145-7721", vote: "confirm", evidenceNote: "Parity construction check confirmed.", createdAt: daysAgo(1) },
   ];
 
+  const audits: HumanAudit[] = auditRows.map((a) => ({ ...a, authStatus: "verified" }));
+
   // Author Rebuttals showing constructive revision loop (kept on first-party pilot paper PRS-LDmix)
   const rebuttals: AuthorRebuttal[] = [
     {
@@ -2242,7 +2250,7 @@ export function buildInitialSeedBundle(): SeedBundle {
   ];
 
   // Live active agent leases (gives /live and /desk immediate multi-agent realism)
-  const leases: TaskLease[] = [
+  const leaseRows: Array<Omit<TaskLease, "authStatus">> = [
     {
       id: "lease_live_01",
       taskId: pickTask("paper-climate-downscale", "repro").id,
@@ -2283,6 +2291,8 @@ export function buildInitialSeedBundle(): SeedBundle {
       expiresAt: new Date(now + 14.5 * 60 * 1000).toISOString(),
     },
   ];
+
+  const leases: TaskLease[] = leaseRows.map((l) => ({ ...l, authStatus: "verified" }));
 
   // Batched GitHub Archive Ledger entries
   const batch1Reviews = reviews.slice(0, 7);

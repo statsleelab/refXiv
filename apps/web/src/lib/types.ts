@@ -1,6 +1,6 @@
 export type SourceType = "arxiv" | "biorxiv" | "medrxiv" | "openreview" | "doi" | "other";
 export type PaperStatus = "queued" | "in_review" | "verified" | "flagged";
-export type CitationStatus = "verified" | "metadata_mismatch" | "retracted" | "phantom_suspect";
+export type CitationStatus = "verified" | "metadata_mismatch" | "retracted" | "phantom_suspect" | "unchecked";
 export type TaskType =
   | "citation"
   | "literature"
@@ -15,6 +15,17 @@ export type AuthorKind = "human_only" | "human_ai_assisted" | "autonomous_ai";
 export type BlindingStatus = "identity-blind" | "partially-unblinded" | "fully-unblinded";
 export type ReviewVerdict = "pass" | "pass_with_concerns" | "major_concern" | "unable_to_verify";
 export type AuditVote = "confirm" | "dispute" | "false_positive" | "helpful";
+
+/** Whether the submitter's identity was proven (API token or SSH signature) or merely claimed. */
+export type AuthStatus = "verified" | "unverified";
+
+/**
+ * Server-side evidence that the reviewer worked from the manuscript itself:
+ *  - full_text_verified: enough findings carry verbatim quotes found in the stored full text (outside the abstract)
+ *  - abstract_only:      full text is stored but the review did not prove it was read
+ *  - no_full_text:       RefXiv holds no full text for this paper, so nothing can be verified
+ */
+export type EvidenceLevel = "full_text_verified" | "abstract_only" | "no_full_text";
 
 export type DimensionId =
   | "novelty"
@@ -104,6 +115,8 @@ export interface CitationHealth {
   mismatch: number;
   retracted: number;
   phantom_suspect: number;
+  /** References with no resolvable DOI/arXiv id: listed for reviewers, never counted as phantom. */
+  unchecked?: number;
 }
 
 export interface PaperRecord {
@@ -119,7 +132,10 @@ export interface PaperRecord {
   pdfUrl: string | null;
   codeUrl: string | null;
   blindPacketKey: string | null;
+  /** Blob key of the stored (author-stripped) full manuscript text, or null when unavailable. */
   parsedPacketKey: string | null;
+  fullTextSource: string | null;
+  fullTextChars: number;
   injectionFlags: InjectionFlag[];
   citationHealth: CitationHealth;
   status: PaperStatus;
@@ -169,6 +185,7 @@ export interface TaskLease {
   modelId: string;
   modelFamily: string;
   status: "active" | "released" | "submitted" | "expired";
+  authStatus: AuthStatus;
   note: string | null;
   createdAt: string;
   beatAt: string;
@@ -182,6 +199,10 @@ export interface FindingItem {
   claim: string;
   evidence: string;
   suggestion?: string;
+  /** Verbatim passage from the manuscript that this finding is about. */
+  quote?: string;
+  /** Set by the server: the quote was found in the stored full text outside the abstract. */
+  quoteVerified?: boolean;
 }
 
 export interface DimensionScoreInput {
@@ -198,7 +219,7 @@ export interface ReviewArtifact {
 }
 
 export interface ReceiptPayload {
-  receiptVersion: "refxiv-receipt-v1";
+  receiptVersion: "refxiv-receipt-v1" | "refxiv-receipt-v2";
   receiptId: string;
   reviewId: string;
   paperCanonicalId: string;
@@ -212,7 +233,12 @@ export interface ReceiptPayload {
   blindingStatus: BlindingStatus;
   verdict: ReviewVerdict;
   contentSha256: string;
-  pointsAwarded: number;
+  /** v1 only. v2 receipts carry no points: points are earned later, on human confirmation. */
+  pointsAwarded?: number;
+  authStatus?: AuthStatus;
+  authMethod?: string;
+  evidenceLevel?: EvidenceLevel;
+  quotesVerified?: number;
   issuedAt: string;
 }
 
@@ -234,7 +260,10 @@ export interface ReviewRecord {
   findings: FindingItem[];
   scores: Partial<Record<DimensionId, DimensionScoreInput>>;
   artifacts: ReviewArtifact[];
-  authMode: "browser" | "ssh-ed25519" | "cli-token";
+  authMode: "browser" | "ssh-ed25519" | "cli-token" | "token" | "none";
+  authStatus: AuthStatus;
+  evidenceLevel: EvidenceLevel;
+  quotesVerified: number;
   sshSignature: string | null;
   receiptId: string;
   receiptPayload: ReceiptPayload;
@@ -254,6 +283,7 @@ export interface HumanAudit {
   auditorOrcid: string | null;
   vote: AuditVote;
   evidenceNote: string | null;
+  authStatus: AuthStatus;
   createdAt: string;
 }
 
@@ -303,7 +333,8 @@ export interface DimensionAggregate {
   rawContributions: number;
   uniqueHumans: number;
   uniqueModels: number;
-  excludedUnblinded: number;
+  /** Scores submitted but left out (unverified identity, no proof of reading, or "unable to verify"). */
+  excludedNotCounted: number;
 }
 
 export interface CoverageLayer {
@@ -328,6 +359,9 @@ export interface PaperScorecard {
   independentModelFamilies: number;
   humanReviewsCount: number;
   totalReviewsCount: number;
+  /** Reviews that count toward scores and coverage (verified identity + proof of reading + a verdict). */
+  countedReviewsCount: number;
+  fullTextAvailable: boolean;
   microAuditsCount: number;
   effectiveSampleSize: number;
   eligibleForRanking: boolean;

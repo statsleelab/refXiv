@@ -1,5 +1,6 @@
 "use client";
 
+import { authHeaders } from "@/lib/clientAuth";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { ArrowRight, Sparkles } from "lucide-react";
@@ -22,7 +23,7 @@ export function NotIndexedMirrorClient({
     try {
       const res = await fetch("/api/v1/papers", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({
           identifier,
           codeUrl: codeUrl.trim() || null,
@@ -49,9 +50,9 @@ export function NotIndexedMirrorClient({
         This preprint is not yet indexed on RefXiv
       </h1>
       <p className="secondary" style={{ margin: "0 0 18px" }}>
-        Detected canonical target <code className="font-mono">{canonicalPreview}</code>. Trigger RefXiv&apos;s live
-        pipeline to fetch metadata from arXiv/Crossref/OpenAlex, run the prompt-injection sanitizer, generate an
-        identity-blind packet, verify references, and decompose open review tasks in seconds.
+        Detected <code className="font-mono">{canonicalPreview}</code>. Adding it fetches the metadata and full
+        text, checks the reference list, and opens review tasks. Nothing is stored if the source cannot be
+        reached, so it is safe to retry.
       </p>
 
       <label className="stack-sm" style={{ marginBottom: "16px" }}>

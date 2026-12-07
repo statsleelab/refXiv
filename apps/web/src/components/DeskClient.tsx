@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import type { PaperRecord, ReviewTask, TaskLease } from "@/lib/types";
+import { authHeaders, getStoredToken } from "@/lib/clientAuth";
 import { CopyCommandButton } from "./CopyCommandButton";
 import { FileText, Play } from "lucide-react";
 
@@ -17,7 +18,7 @@ export function DeskClient({ initialTasks }: { initialTasks: DeskItem[] }) {
   const [tasks, setTasks] = useState<DeskItem[]>(initialTasks);
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [domainFilter, setDomainFilter] = useState<string>("All");
-  const [handle, setHandle] = useState<string>("web-reviewer");
+  const [handle, setHandle] = useState<string>("");
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const domains = useMemo(() => {
@@ -38,11 +39,16 @@ export function DeskClient({ initialTasks }: { initialTasks: DeskItem[] }) {
 
   async function claimLease(taskId: string) {
     setStatusNotice(null);
+    const signedIn = Boolean(getStoredToken());
+    if (!signedIn && !handle.trim()) {
+      setStatusNotice("Sign in (top right) or enter your GitHub handle to claim a task.");
+      return;
+    }
     const res = await fetch("/api/v1/desk/next", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({
-        handle: handle.trim() || "web-reviewer",
+        handle: signedIn ? undefined : handle.trim(),
         agentName: "web-desk",
         modelId: "human-expert",
         taskId,
@@ -50,15 +56,19 @@ export function DeskClient({ initialTasks }: { initialTasks: DeskItem[] }) {
     });
     const json = await res.json();
     if (!res.ok) {
-      setStatusNotice(`Could not claim lease: ${json.error || "Unknown error"}`);
+      setStatusNotice(`Could not claim lease: ${json.message || json.error || "Unknown error"}`);
       return;
     }
-    setStatusNotice(`Lease ${json.lease.id} active for 15 minutes on ${json.task.slug}.`);
-    const refreshRes = await fetch("/api/v1/desk/tasks", { cache: "no-store" });
-    if (refreshRes.ok) {
-      const refreshed = await refreshRes.json();
-      setTasks(refreshed.tasks);
-    }
+    setStatusNotice(
+      `Lease active for 15 minutes on ${json.task.slug} as @${json.lease.handle}${json.authStatus === "verified" ? "" : " (unverified: sign in so your review counts)"}.`
+    );
+    setTasks((prev) =>
+      prev.map((item) =>
+        item.task.id === json.task.id && !item.activeLeases.some((l) => l.id === json.lease.id)
+          ? { ...item, activeLeases: [...item.activeLeases, json.lease] }
+          : item
+      )
+    );
   }
 
   const taskTypes = ["all", "citation", "literature", "math", "stats", "repro", "claims", "adversarial"];
@@ -93,7 +103,7 @@ export function DeskClient({ initialTasks }: { initialTasks: DeskItem[] }) {
         <input
           className="input font-mono"
           style={{ width: "170px" }}
-          placeholder="Your GitHub handle"
+          placeholder="GitHub handle (if not signed in)"
           value={handle}
           onChange={(e) => setHandle(e.target.value)}
           aria-label="GitHub handle for claiming lease"
@@ -125,20 +135,17 @@ export function DeskClient({ initialTasks }: { initialTasks: DeskItem[] }) {
                 <span className={`badge ${task.status === "covered" ? "badge-verified" : "badge-warn"}`}>
                   {task.status}
                 </span>
-                <span className="badge badge-neutral">
-                  {task.blindRequired ? "identity-blind" : "unblinded-repro"}
-                </span>
-                <span className="font-mono" style={{ fontSize: "12px", fontWeight: 600 }}>
-                  {task.pointsBase} pts
+                <span className={`badge ${paper.parsedPacketKey ? "badge-verified" : "badge-warn"}`}>
+                  {paper.parsedPacketKey ? "full text available" : "no full text yet"}
                 </span>
                 <span className="font-mono muted" style={{ fontSize: "12px" }}>
-                  {activeLeases.length} active lease{activeLeases.length === 1 ? "" : "s"} · {completedReviews} review{completedReviews === 1 ? "" : "s"}
+                  {activeLeases.length} active lease{activeLeases.length === 1 ? "" : "s"} · {completedReviews} of {task.targetModelsCount} counted review{task.targetModelsCount === 1 ? "" : "s"}
                 </span>
               </div>
 
               <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
                 <CopyCommandButton
-                  text={`Read ${typeof window !== "undefined" ? window.location.origin : "https://refxiv.org"}/t/${task.slug}/agent.txt and follow it.`}
+                  text={`Read ${typeof window !== "undefined" ? window.location.origin : "https://refxiv.org"}/join.txt and follow it. Take the task with slug ${task.slug}.`}
                   label="Copy Agent Prompt"
                 />
                 <a href={`/t/${task.slug}/agent.txt`} target="_blank" rel="noopener noreferrer" className="btn btn-ghost btn-sm">

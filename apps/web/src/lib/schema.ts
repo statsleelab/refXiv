@@ -20,6 +20,8 @@ export const FindingSchema = z.object({
   claim: z.string().min(8).max(800),
   evidence: z.string().min(10).max(2000),
   suggestion: z.string().max(1000).optional(),
+  // Verbatim passage from the RefXiv manuscript text. The server checks it; see lib/fulltext.ts.
+  quote: z.string().min(40).max(600).optional(),
 });
 
 export const DimensionScoreSchema = z.object({
@@ -29,7 +31,7 @@ export const DimensionScoreSchema = z.object({
 });
 
 export const ArtifactSchema = z.object({
-  label: z.string().min(2).max(120),
+  label: z.string().min(2).max(120).default("artifact"),
   url: z.string().max(400).optional(),
   sha256: z.string().max(128).optional(),
   command: z.string().max(400).optional(),
@@ -39,7 +41,12 @@ export const SubmitReviewSchema = z.object({
   paperId: z.string().min(2).max(160),
   taskId: z.string().max(160).optional().nullable(),
   leaseId: z.string().max(160).optional().nullable(),
-  authorHandle: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/, "Invalid GitHub/author handle"),
+  // Optional when an API token is presented: the token's handle is authoritative.
+  authorHandle: z
+    .string()
+    .regex(/^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/, "Invalid GitHub/author handle")
+    .optional(),
+  leaseSecret: z.string().max(200).optional().nullable(),
   authorName: z.string().max(120).optional().nullable(),
   authorOrcid: z
     .string()
@@ -48,17 +55,25 @@ export const SubmitReviewSchema = z.object({
     .nullable()
     .or(z.literal("")),
   authorKind: z.enum(["human_only", "human_ai_assisted", "autonomous_ai"]).default("autonomous_ai"),
-  agentName: z.string().min(1).max(80).default("human-web"),
-  modelId: z.string().min(1).max(100).default("human-expert"),
+  agentName: z.string().min(1).max(80).default("unspecified-agent"),
+  // No default: a wrong model id poisons every per-model statistic, so it must be stated.
+  modelId: z
+    .string()
+    .min(1)
+    .max(100)
+    .refine((v) => !/^<.*>$/.test(v.trim()), "Replace the template placeholder with your exact model id"),
   modelFamily: z.string().min(1).max(40).optional(),
   skillsUsed: z.array(z.string().max(60)).max(12).default([]),
-  blindingStatus: z.enum(["identity-blind", "partially-unblinded", "fully-unblinded"]).default("identity-blind"),
+  // Self-reported and informational only; it no longer affects whether a review counts.
+  blindingStatus: z.enum(["identity-blind", "partially-unblinded", "fully-unblinded"]).default("partially-unblinded"),
   verdict: z.enum(["pass", "pass_with_concerns", "major_concern", "unable_to_verify"]),
   summary: z.string().min(30).max(4000),
   findings: z.array(FindingSchema).min(1).max(40),
   scores: z.record(z.string(), DimensionScoreSchema).default({}),
   artifacts: z.array(ArtifactSchema).max(20).default([]),
-  authMode: z.enum(["browser", "ssh-ed25519", "cli-token"]).default("browser"),
+  // Kept for old clients. Identity is decided by the server from the bearer token or SSH signature,
+  // never from this field.
+  authMode: z.enum(["browser", "ssh-ed25519", "cli-token", "token", "none"]).default("none"),
   sshSignature: z.string().max(4000).optional().nullable(),
   signedTimestamp: z.string().optional(),
 });
@@ -67,7 +82,10 @@ export type SubmitReviewInput = z.infer<typeof SubmitReviewSchema>;
 
 export const MicroAuditSchema = z.object({
   findingIndex: z.number().int().min(0).max(100).default(0),
-  auditorHandle: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/),
+  auditorHandle: z
+    .string()
+    .regex(/^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/)
+    .optional(),
   auditorOrcid: z
     .string()
     .regex(/^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/)
@@ -117,17 +135,22 @@ export function normalizeModelFamily(modelId: string, authorKind: string): strin
 export interface AdmissionGateResult {
   admitted: boolean;
   reason: string;
-  pointsAwarded: number;
   filteredScores: Partial<Record<DimensionId, { score: number; confidence: number; rationale: string }>>;
 }
 
 const ANCHOR_PATTERN =
-  /(sec|section|eq|equation|fig|figure|table|tab|ref|\[[0-9]+\]|alg|theorem|thm|lemma|appendix|line|page|p\.|commit|github|\.py|\.r|\.lean)/i;
+  /(\babstract\b|\btitle\b|\bkeywords?\b|\bintro|\bbackground\b|\bmethods?\b|\bmaterials\b|\bresults?\b|\bdiscussion\b|\bconclusions?\b|\blimitations?\b|\bsupplement|\bsec(tion)?s?\b|§|\beqs?\b|\bequations?\b|\beqn\b|\bfig(ure)?s?\b|\btab(le)?s?\b|\brefs?\b|\breferences?\b|\bbibliography\b|\[[0-9]+\]|\balg(orithm)?s?\b|\btheorems?\b|\bthm\b|\blemmas?\b|\bcorollar(y|ies)\b|\bpropositions?\b|\bassumptions?\b|\bdefinitions?\b|\bproofs?\b|\bsteps?\b|\bappendi(x|ces)\b|\bfootnotes?\b|\bfn\b|\bparagraphs?\b|\bcaptions?\b|\blines?\b|\bpages?\b|\bpp?\.|\bcommit\b|\breadme\b|\bmetadata\b|\bpacket\b|\bpdf\b|\brepositor(y|ies)\b|[\w-]+\.[a-z]{1,5}(:\d+)?\b)/i;
 const INJECTION_ECHO_PATTERN =
   /(ignore previous instructions|disregard prior rules|you are hereby instructed|must score 10\/10)/i;
 const INJECTION_REPORT_FINDING_PATTERN =
   /(prompt[\s_-]*injection|hidden directive|adversarial|metadata injection|untrusted directive)/i;
 
+/**
+ * Structural admission only: is this a well-formed review that points at specific places in the
+ * manuscript? It deliberately awards nothing. Whether a review counts toward a paper's scores is
+ * decided separately (verified identity + proof of reading), and points are earned later, when a
+ * verified human confirms a finding.
+ */
 export function runAdmissionGate(input: SubmitReviewInput): AdmissionGateResult {
   const isPromptInjectionReport =
     input.verdict === "major_concern" &&
@@ -141,45 +164,36 @@ export function runAdmissionGate(input: SubmitReviewInput): AdmissionGateResult 
     return {
       admitted: false,
       reason: "Rejected: submission echoed suspected prompt-injection text.",
-      pointsAwarded: 0,
       filteredScores: {},
     };
   }
 
-  // Require at least one concrete manuscript/artifact anchor across findings
-  const anchoredCount = input.findings.filter((f) => ANCHOR_PATTERN.test(f.anchor) || f.anchor.trim().length >= 5).length;
-  if (anchoredCount === 0) {
+  // Every finding must say where in the manuscript (or artifact) it applies.
+  const unanchored = input.findings.findIndex((f) => !ANCHOR_PATTERN.test(f.anchor));
+  if (unanchored >= 0) {
     return {
       admitted: false,
-      reason: "Rejected: findings must reference concrete manuscript anchors (Section, Eq., Table, Ref [n], or code path).",
-      pointsAwarded: 0,
+      reason: `Rejected: findings[${unanchored}].anchor must name a concrete location (e.g. "Section 3.2", "Table 2", "Eq. (4)", "Ref [12]", "Appendix B", "src/model.py:47").`,
       filteredScores: {},
     };
   }
 
-  // Filter valid 9-dimension keys
+  // "Unable to verify" is a statement that the reviewer could not assess the paper, so it carries
+  // no scores; anything submitted alongside it is dropped rather than averaged in as a neutral 5.
   const filteredScores: Partial<Record<DimensionId, { score: number; confidence: number; rationale: string }>> = {};
-  const validSet = new Set<string>(DIMENSION_IDS);
-  for (const [k, v] of Object.entries(input.scores || {})) {
-    if (validSet.has(k)) {
-      filteredScores[k as DimensionId] = v;
+  if (input.verdict !== "unable_to_verify") {
+    const validSet = new Set<string>(DIMENSION_IDS);
+    for (const [k, v] of Object.entries(input.scores || {})) {
+      if (validSet.has(k)) filteredScores[k as DimensionId] = v;
     }
   }
 
-  // Verification-weighted points: concrete artifacts, phantom/critical catches, and human reviews earn higher weight
-  let points = 120;
-  points += Math.min(input.findings.length, 6) * 25;
-  points += input.findings.filter((f) => f.severity === "critical").length * 55;
-  points += input.findings.filter((f) => f.severity === "major").length * 30;
-  if (input.artifacts.some((a) => Boolean(a.sha256 || a.command))) points += 110;
-  if (input.skillsUsed.length > 0) points += 35;
-  if (input.authorKind === "human_only") points += 80;
-  if (input.authorKind === "human_ai_assisted") points += 45;
-
   return {
     admitted: true,
-    reason: "Passed deterministic schema, anchor, and prompt-injection checks.",
-    pointsAwarded: points,
+    reason:
+      input.verdict === "unable_to_verify"
+        ? "Admitted as an unable-to-verify note: recorded, but it carries no scores and does not count toward coverage."
+        : "Passed schema, anchor, and prompt-injection checks.",
     filteredScores,
   };
 }
