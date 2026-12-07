@@ -410,6 +410,7 @@ export async function claimTaskFromDesk(params: {
   | {
       lease: TaskLease & { secret: string };
       renewed: boolean;
+      warning: string | null;
       task: ReviewTask;
       paper: ReturnType<typeof reviewerPacketView>;
       briefUrl: string;
@@ -464,12 +465,15 @@ export async function claimTaskFromDesk(params: {
       await sqliteStore.getRecentlyDroppedTaskIds(handle, new Date(Date.now() - 60 * 60 * 1000).toISOString())
     );
     const holding = new Set(mine.map((l) => l.taskId));
-    const fresh = pool.filter((t) => !done.has(t.task.id) && !dropped.has(t.task.id) && !holding.has(t.task.id));
+    // Automatic assignment only hands out tasks whose paper has full text on RefXiv: a review of
+    // anything else cannot count. Such tasks can still be taken by naming the task or the paper.
+    const assignable = params.paperId ? pool : pool.filter((t) => Boolean(t.paper.parsedPacketKey));
+    const fresh = assignable.filter((t) => !done.has(t.task.id) && !dropped.has(t.task.id) && !holding.has(t.task.id));
     // Tasks that already reached their target number of counted reviews are offered last.
     chosen =
       fresh.find((t) => t.completedReviews < t.task.targetModelsCount) ??
       fresh[0] ??
-      pool.find((t) => !done.has(t.task.id) && !holding.has(t.task.id));
+      assignable.find((t) => !done.has(t.task.id) && !holding.has(t.task.id));
     if (!chosen) {
       return {
         error: "nothing_left_for_you",
@@ -515,6 +519,9 @@ export async function claimTaskFromDesk(params: {
   return {
     lease: { ...saved.lease, secret },
     renewed: !saved.created,
+    warning: chosen.paper.parsedPacketKey
+      ? null
+      : "RefXiv holds no full text for this paper, so a review of this task cannot count yet. Release the lease unless your owner can upload the manuscript (see /join.txt, Step 3).",
     task: chosen.task,
     paper: reviewerPacketView(chosen.paper, chosen.task),
     briefUrl: `/t/${chosen.task.slug}/agent.txt`,

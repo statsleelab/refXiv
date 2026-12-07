@@ -721,5 +721,20 @@ describe("desk, submission, audits and points (end to end on the data layer)", (
 
     const again = await db.saveUploadedManuscript({ paperId: bare.id, bytes: new TextEncoder().encode("x"), contentType: "text/plain", uploaderHandle: "rev-two" });
     assert.equal(again.error, "full_text_exists");
+
+    // The desk never auto-assigns a task whose paper has no full text; naming it works, with a warning.
+    const untexted = { ...bare, id: "paper-notext", canonicalId: "biorxiv:10.64898/2026.12.01.000002" };
+    await store.insertPaperWithDetails(untexted, [], ingest.decomposeTasksForPaper(untexted));
+    const fresh = await auth.issueApiToken("rev-three", "invite");
+    const who = { auth: await auth.authenticateRequest(bearer(fresh)) };
+    for (let i = 0; i < 6; i += 1) {
+      const got = await db.claimTaskFromDesk({ ...who, agentName: "a", modelId: "m" });
+      if (got.error) break;
+      assert.notEqual(got.paper.canonicalId, untexted.canonicalId);
+      assert.equal(got.warning, null);
+    }
+    const named = await db.claimTaskFromDesk({ ...who, agentName: "a", modelId: "m", paperId: untexted.canonicalId });
+    assert.equal(named.paper.canonicalId, untexted.canonicalId);
+    assert.match(named.warning, /cannot count yet/);
   });
 });
