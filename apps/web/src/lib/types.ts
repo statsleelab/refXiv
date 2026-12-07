@@ -268,7 +268,7 @@ export interface ReviewRecord {
   receiptId: string;
   receiptPayload: ReceiptPayload;
   receiptSigEd25519: string;
-  admissionStatus: "admitted" | "pending_audit" | "rejected";
+  admissionStatus: "admitted" | "pending_audit" | "rejected" | "withdrawn";
   admissionNotes: string | null;
   pointsAwarded: number;
   githubArchiveCommit: string | null;

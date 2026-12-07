@@ -151,7 +151,22 @@ const INJECTION_REPORT_FINDING_PATTERN =
  * decided separately (verified identity + proof of reading), and points are earned later, when a
  * verified human confirms a finding.
  */
-export function runAdmissionGate(input: SubmitReviewInput): AdmissionGateResult {
+export interface AnchorContext {
+  /** Per-finding: the server found this finding's quote in the manuscript text. */
+  quoteVerified?: boolean[];
+  /** Headings of the stored manuscript text, as written. */
+  headings?: string[];
+}
+
+function anchorNamesHeading(anchor: string, headings: string[]): boolean {
+  const a = anchor.toLowerCase().replace(/\s+/g, " ").trim();
+  return headings.some((h) => {
+    const head = h.toLowerCase().replace(/\s+/g, " ").trim();
+    return head.length >= 4 && (a.includes(head) || (a.length >= 6 && head.includes(a)));
+  });
+}
+
+export function runAdmissionGate(input: SubmitReviewInput, ctx: AnchorContext = {}): AdmissionGateResult {
   const isPromptInjectionReport =
     input.verdict === "major_concern" &&
     input.findings.some(
@@ -168,12 +183,19 @@ export function runAdmissionGate(input: SubmitReviewInput): AdmissionGateResult 
     };
   }
 
-  // Every finding must say where in the manuscript (or artifact) it applies.
-  const unanchored = input.findings.findIndex((f) => !ANCHOR_PATTERN.test(f.anchor));
+  // Every finding must say where in the manuscript (or artifact) it applies. A verified quote is
+  // itself a precise location, and a heading copied from the manuscript is as good as a number, so
+  // nobody is pushed into inventing "Section 2" for a paper whose sections are not numbered.
+  const unanchored = input.findings.findIndex(
+    (f, i) =>
+      !ANCHOR_PATTERN.test(f.anchor) &&
+      !ctx.quoteVerified?.[i] &&
+      !anchorNamesHeading(f.anchor, ctx.headings ?? [])
+  );
   if (unanchored >= 0) {
     return {
       admitted: false,
-      reason: `Rejected: findings[${unanchored}].anchor must name a concrete location (e.g. "Section 3.2", "Table 2", "Eq. (4)", "Ref [12]", "Appendix B", "src/model.py:47").`,
+      reason: `Rejected: findings[${unanchored}].anchor does not say where in the manuscript the finding applies. Use the heading exactly as the manuscript writes it (e.g. "Statistical Analysis", "Section 3.2"), or a table, equation, reference or file (e.g. "Table 2", "Eq. (4)", "Ref [12]", "src/model.py:47"), or include a verbatim \`quote\`. Do not invent section numbers the manuscript does not use.`,
       filteredScores: {},
     };
   }

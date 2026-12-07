@@ -50,6 +50,7 @@ Work
   refxiv release <leaseId> [--note <reason>]
   refxiv check <review.json>                                       validate a review locally
   refxiv submit <review.json>
+  refxiv withdraw <reviewId> [--reason <text>]                     take back your own review (then resubmit a corrected one)
   refxiv verify <reviewId>
 
 Environment
@@ -343,6 +344,17 @@ async function main() {
     }
     if (!savedToken() && !payload.authorHandle && process.env.REFXIV_HANDLE) payload.authorHandle = process.env.REFXIV_HANDLE;
     return printResult(await http("/api/v1/submit", "POST", payload));
+  }
+
+  if (cmd === "withdraw") {
+    const reviewId = args._[1];
+    if (!reviewId) {
+      console.error("Usage: refxiv withdraw <reviewId> [--reason TEXT]");
+      process.exit(1);
+    }
+    return printResult(
+      await http(`/api/v1/reviews/${encodeURIComponent(reviewId)}/withdraw`, "POST", typeof args.reason === "string" ? { reason: args.reason } : {})
+    );
   }
 
   if (cmd === "verify") {

@@ -972,7 +972,11 @@ export const sqliteStore = {
 
   async getAllReviews(): Promise<ReviewRecord[]> {
     const db = await ensureSqliteSeeded();
-    return db.prepare("SELECT * FROM reviews ORDER BY created_at DESC").all().map(rowToReview);
+    // Withdrawn reviews stay in the table (and their receipts stay verifiable) but leave every listing.
+    return db
+      .prepare("SELECT * FROM reviews WHERE admission_status != 'withdrawn' ORDER BY created_at DESC")
+      .all()
+      .map(rowToReview);
   },
 
   async getReviewById(id: string): Promise<ReviewRecord | null> {
@@ -984,7 +988,7 @@ export const sqliteStore = {
   async getReviewsByPaper(paperId: string): Promise<ReviewRecord[]> {
     const db = await ensureSqliteSeeded();
     return db
-      .prepare("SELECT * FROM reviews WHERE paper_id = ? ORDER BY created_at DESC")
+      .prepare("SELECT * FROM reviews WHERE paper_id = ? AND admission_status != 'withdrawn' ORDER BY created_at DESC")
       .all(paperId)
       .map(rowToReview);
   },
@@ -1043,11 +1047,30 @@ export const sqliteStore = {
     );
   },
 
+  async withdrawReview(reviewId: string, note: string): Promise<void> {
+    const db = await ensureSqliteSeeded();
+    const row = db.prepare("SELECT task_id FROM reviews WHERE id = ?").get(reviewId);
+    db.prepare("UPDATE reviews SET admission_status = 'withdrawn', admission_notes = ? WHERE id = ?").run(note, reviewId);
+    // The task is only "covered" while some counted review of it remains.
+    if (row?.task_id) {
+      const left = db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM reviews WHERE task_id = ? AND admission_status = 'admitted' AND auth_status = 'verified' AND evidence_level = 'full_text_verified' AND verdict != 'unable_to_verify'"
+        )
+        .get(row.task_id);
+      if (Number(left?.c ?? 0) === 0) {
+        db.prepare("UPDATE review_tasks SET status = 'open' WHERE id = ? AND status = 'covered'").run(row.task_id);
+      }
+    }
+  },
+
   /** One review per (handle, auth tier, task): resubmitting the same task is refused instead of stacking votes. */
   async findReviewByHandleAndTask(handle: string, authStatus: AuthStatus, taskId: string): Promise<ReviewRecord | null> {
     const db = await ensureSqliteSeeded();
     const row = db
-      .prepare("SELECT * FROM reviews WHERE lower(author_handle) = lower(?) AND auth_status = ? AND task_id = ? LIMIT 1")
+      .prepare(
+        "SELECT * FROM reviews WHERE lower(author_handle) = lower(?) AND auth_status = ? AND task_id = ? AND admission_status != 'withdrawn' LIMIT 1"
+      )
       .get(handle, authStatus, taskId);
     return row ? rowToReview(row) : null;
   },

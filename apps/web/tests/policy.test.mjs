@@ -155,6 +155,9 @@ describe("full text conversion and proof of reading", () => {
       assert.equal(m.text.includes(leaked), false, `leaked: ${leaked}`);
     }
     assert.equal(m.references.length, 2);
+    // The reference list is returned separately and is not repeated inside the body text.
+    assert.equal(m.text.includes("Rare-variant association testing with SKAT"), false);
+    assert.equal(/^## References$/m.test(m.text), false);
     assert.match(m.references[0], /10\.1016\/j\.ajhg\.2011\.05\.029/);
     assert.equal(m.references[0].includes("Cited by"), false);
     assert.deepEqual(fulltext.extractReferenceIds(m.references[0]), { doi: "10.1016/j.ajhg.2011.05.029" });
@@ -170,11 +173,14 @@ describe("full text conversion and proof of reading", () => {
       <contrib-group><contrib><name><surname>Curie</surname><given-names>Marie</given-names></name></contrib></contrib-group>
       <aff>Radium Institute</aff><abstract><p>We ran a pilot trial.</p></abstract><funding-group><funding-statement>Funded by ZZZ-999</funding-statement></funding-group></article-meta></front>
       <body><sec><title>Methods</title><p>Participants were randomised before consent was obtained. ${FILLER}</p>
-      <table-wrap><table><tr><td>Recruitment</td><td>66/128</td></tr></table></table-wrap></sec></body>
+      <table-wrap><caption><title>Feasibility outcomes by arm</title></caption><table><tr><td>Recruitment</td><td>66/128</td></tr></table></table-wrap></sec></body>
       <back><ack><p>Thanks to the Radium Institute.</p></ack><ref-list><ref id="r1"><label>1</label><mixed-citation>Smith J. Trials. <pub-id pub-id-type="doi">10.1000/xyz123</pub-id></mixed-citation></ref></ref-list></back></article>`;
     const m = fulltext.jatsToManuscript(jats);
     assert.match(m.text, /# Pilot Trial of X/);
     assert.match(m.text, /## Methods/);
+    // A table caption is text, not a section heading with nothing under it.
+    assert.equal(/^#+ Feasibility outcomes by arm$/m.test(m.text), false);
+    assert.match(m.text, /Feasibility outcomes by arm/);
     assert.match(m.text, /Recruitment \| 66\/128/);
     for (const leaked of ["Curie", "Radium", "ZZZ-999"]) assert.equal(m.text.includes(leaked), false, `leaked: ${leaked}`);
     assert.equal(m.references.length, 1);
@@ -193,6 +199,8 @@ describe("full text conversion and proof of reading", () => {
       { quote: "the e-burden statistic shows a mildly liberal tendency for gaussian outcomes" }, // same passage reused
     ]);
     assert.deepEqual(check.verified, [true, false, false, false, false, false]);
+    // Each failure says why, so a reviewer can fix the quote instead of guessing.
+    assert.deepEqual(check.status, ["verified", "in_abstract", "not_found", "too_short", "missing", "duplicate"]);
     assert.equal(check.grounded, false); // 1 verified < 2 required
 
     const single = fulltext.verifyQuotes(m.text, abstract, [{ quote: "Gaussian outcomes with a window size of 100." }]);
@@ -200,6 +208,14 @@ describe("full text conversion and proof of reading", () => {
     assert.equal(single.grounded, true);
 
     assert.equal(fulltext.verifyQuotes(null, abstract, [{ quote: "anything at all that is long enough to be a quote" }]).grounded, false);
+  });
+
+  test("picks the PDF pages that hold table captions when the XML has no table markup", () => {
+    const pages = ["Title page text", "Body text that mentions Table 3 in passing.", "Table 3. Baseline characteristics\nAge 19.8 20.5", "References"];
+    const out = fulltext.tablePagesFromPdfText(pages);
+    assert.match(out, /\[PDF page 3\]\nTable 3\. Baseline characteristics/);
+    assert.equal(out.includes("Body text that mentions"), false);
+    assert.equal(fulltext.tablePagesFromPdfText(["no tables here"]), "");
   });
 
   test("splits a numbered reference section out of plain PDF text", () => {
@@ -521,7 +537,7 @@ describe("desk, submission, audits and points (end to end on the data layer)", (
     assert.equal(res.review.authorHandle, "rev-one");
     assert.equal(res.review.authStatus, "verified");
     assert.equal(res.review.evidenceLevel, "full_text_verified");
-    assert.deepEqual(res.quotes, { verified: 2, required: 2, perFinding: [true, true] });
+    assert.deepEqual(res.quotes, { verified: 2, required: 2, perFinding: [true, true], status: ["verified", "verified"] });
     assert.equal(res.review.pointsAwarded, 0);
     assert.equal(res.receipt.payload.receiptVersion, "refxiv-receipt-v2");
     assert.equal("pointsAwarded" in res.receipt.payload, false);
@@ -599,6 +615,17 @@ describe("desk, submission, audits and points (end to end on the data layer)", (
   test("structural admission still rejects unanchored findings and placeholder model ids", async () => {
     const res = await db.submitStructuredReview(review({ taskId: taskClaims.slug, findings: [finding({ anchor: "overall" })] }), await ctx("rev-two"));
     assert.equal(res.status, 422);
+    assert.match(res.message, /Do not invent section numbers/);
+
+    // A heading copied from the manuscript, or a verified quote, locates a finding without any
+    // "Section N" keyword, so papers with unnumbered sections do not push reviewers to invent one.
+    const noKeyword = { summary: "x".repeat(40), verdict: "pass", scores: {}, findings: [{ anchor: "Randomization, Allocation Concealment and Blinding" }, { anchor: "where the estimator is defined" }] };
+    assert.equal(schema.runAdmissionGate(noKeyword).admitted, false);
+    assert.equal(schema.runAdmissionGate(noKeyword, { headings: ["Randomization, Allocation Concealment and Blinding"] }).admitted, false);
+    assert.equal(
+      schema.runAdmissionGate(noKeyword, { headings: ["Randomization, Allocation Concealment and Blinding"], quoteVerified: [false, true] }).admitted,
+      true
+    );
     assert.equal(schema.SubmitReviewSchema.safeParse({ ...review(), modelId: "<your exact model id>" }).success, false);
     assert.equal(schema.SubmitReviewSchema.safeParse({ ...review(), modelId: undefined }).success, false);
   });
@@ -637,6 +664,31 @@ describe("desk, submission, audits and points (end to end on the data layer)", (
 
     const bad = await db.recordHumanMicroAudit({ reviewId: countedReviewId, findingIndex: 9, vote: "confirm", ...(await ctx("human-aud")) });
     assert.equal(bad.error, "finding_not_found");
+  });
+
+  test("an author can withdraw a review and resubmit; nobody else can", async () => {
+    const first = await db.submitStructuredReview(review({ taskId: taskClaims.slug }), await ctx("rev-two"));
+    assert.equal(first.counted, true);
+    assert.equal((await store.getTaskByIdOrSlug(taskClaims.slug)).status, "covered");
+
+    const stranger = await db.withdrawReview(first.review.id, (await ctx("rev-one")).auth, false, null);
+    assert.equal(stranger.error, "not_your_review");
+    assert.equal((await db.withdrawReview(first.review.id, null, false, null)).ok, false);
+
+    const mine = await db.withdrawReview(first.review.id, (await ctx("rev-two")).auth, false, "invented a section number");
+    assert.equal(mine.ok, true);
+    const detail = await db.getPaperDetail(canonicalId);
+    assert.equal(detail.reviews.some((r) => r.id === first.review.id), false);
+    assert.equal((await store.getTaskByIdOrSlug(taskClaims.slug)).status, "open");
+    // The record and its receipt survive, marked as withdrawn.
+    const kept = await store.getReviewById(first.review.id);
+    assert.equal(kept.admissionStatus, "withdrawn");
+    assert.match(kept.admissionNotes, /invented a section number/);
+
+    const again = await db.submitStructuredReview(review({ taskId: taskClaims.slug }), await ctx("rev-two"));
+    assert.equal(again.ok, true);
+    assert.equal(again.counted, true);
+    assert.equal((await db.withdrawReview(again.review.id, null, true, "operator cleanup")).ok, true);
   });
 
   test("the leaderboard knows verified identities only", async () => {

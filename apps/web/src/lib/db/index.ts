@@ -369,14 +369,16 @@ export interface DeskError {
 }
 
 /** What a reviewer needs to start work; identity fields are left out of every desk response. */
-function reviewerPacketView(paper: PaperRecord) {
+function reviewerPacketView(paper: PaperRecord, task: ReviewTask) {
   return {
     canonicalId: paper.canonicalId,
     title: paper.title,
     abstract: paper.abstract,
     domains: paper.domains,
     version: paper.version,
-    codeUrl: paper.codeUrl,
+    // A repository URL usually names its owner, so only the code task is given it.
+    codeUrl: task.taskType === "repro" ? paper.codeUrl : null,
+    codeDeclared: Boolean(paper.codeUrl),
     fullTextAvailable: Boolean(paper.parsedPacketKey),
     fullTextChars: paper.fullTextChars,
     manuscriptUrl: paper.parsedPacketKey ? `/api/v1/papers/${paper.canonicalId}/manuscript` : null,
@@ -387,7 +389,7 @@ function reviewerPacketView(paper: PaperRecord) {
 export function publicTaskListItem(item: Awaited<ReturnType<typeof listOpenTasksWithContext>>[number]) {
   return {
     task: item.task,
-    paper: reviewerPacketView(item.paper),
+    paper: reviewerPacketView(item.paper, item.task),
     briefUrl: `/t/${item.task.slug}/agent.txt`,
     activeLeases: item.activeLeases.length,
     completedReviews: item.completedReviews,
@@ -514,7 +516,7 @@ export async function claimTaskFromDesk(params: {
     lease: { ...saved.lease, secret },
     renewed: !saved.created,
     task: chosen.task,
-    paper: reviewerPacketView(chosen.paper),
+    paper: reviewerPacketView(chosen.paper, chosen.task),
     briefUrl: `/t/${chosen.task.slug}/agent.txt`,
     blindPacket,
   };
@@ -623,12 +625,15 @@ export async function submitStructuredReview(
     }
   }
 
-  const gate = runAdmissionGate(input);
-  if (!gate.admitted) return fail(422, "admission_gate_rejected", gate.reason);
-
   // ---- proof of reading: quotes checked against the stored manuscript text
   const manuscript = await getManuscript(paper);
   const quoteCheck = verifyQuotes(manuscript?.text ?? null, paper.abstract, input.findings);
+
+  const gate = runAdmissionGate(input, {
+    quoteVerified: quoteCheck.verified,
+    headings: (manuscript?.text.match(/^#{1,6} .+$/gm) ?? []).map((h) => h.replace(/^#+\s*/, "")),
+  });
+  if (!gate.admitted) return fail(422, "admission_gate_rejected", gate.reason);
   const findings = input.findings.map((f, i) => ({ ...f, quoteVerified: quoteCheck.verified[i] }));
   const evidenceLevel: EvidenceLevel = !manuscript ? "no_full_text" : quoteCheck.grounded ? "full_text_verified" : "abstract_only";
 
@@ -732,7 +737,12 @@ export async function submitStructuredReview(
     review: record,
     counted,
     notCountedReason: whyNotCounted(record),
-    quotes: { verified: quoteCheck.verifiedCount, required: quoteCheck.required, perFinding: quoteCheck.verified },
+    quotes: {
+      verified: quoteCheck.verifiedCount,
+      required: quoteCheck.required,
+      perFinding: quoteCheck.verified,
+      status: quoteCheck.status,
+    },
     notes,
     receipt: {
       receiptId,
@@ -741,6 +751,37 @@ export async function submitStructuredReview(
       certificateUrl: `/c/${reviewId}`,
     },
   };
+}
+
+/**
+ * Authors of a review can withdraw it (for example to correct a mistake and resubmit). The record
+ * is kept, but it disappears from listings, stops counting, and frees the task for a new review by
+ * the same reviewer. Unverified notes have no proven author, so only the operator can remove them.
+ */
+export async function withdrawReview(
+  reviewId: string,
+  auth: AuthContext | null,
+  isAdmin: boolean,
+  reason: string | null
+): Promise<{ ok: true; reviewId: string } | { ok: false; status: number; error: string; message: string }> {
+  const review = await sqliteStore.getReviewById(reviewId);
+  if (!review) return { ok: false, status: 404, error: "review_not_found", message: "Review not found." };
+  if (review.admissionStatus === "withdrawn") return { ok: true, reviewId: review.id };
+  const isAuthor =
+    Boolean(auth) && review.authStatus === "verified" && review.authorHandle.toLowerCase() === auth!.handle.toLowerCase();
+  if (!isAuthor && !isAdmin) {
+    return {
+      ok: false,
+      status: 403,
+      error: "not_your_review",
+      message: "Only the verified author of a review (or the operator) can withdraw it.",
+    };
+  }
+  await sqliteStore.withdrawReview(
+    review.id,
+    `Withdrawn by ${isAuthor ? `@${auth!.handle}` : "the operator"}${reason ? `: ${reason.slice(0, 300)}` : ""}`
+  );
+  return { ok: true, reviewId: review.id };
 }
 
 export async function recordHumanMicroAudit(params: {
