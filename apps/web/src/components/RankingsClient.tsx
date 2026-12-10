@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { filterAndSortRankedPapers, type RankingView } from "@/lib/scoring";
 import type { RankedPaperRow } from "@/lib/types";
 import { AlertTriangle, CheckCircle2, Code2, ShieldAlert, Users } from "lucide-react";
@@ -57,6 +57,18 @@ export function RankingsClient({
   const [humanOnly, setHumanOnly] = useState<boolean>(false);
   const [cleanOnly, setCleanOnly] = useState<boolean>(false);
   const [codeOnly, setCodeOnly] = useState<boolean>(false);
+
+  // Keep the view and the search text in the address bar so a filtered list can be shared or
+  // reloaded. replaceState does not navigate, so typing does not refetch the page.
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (view !== "top") params.set("view", view);
+    if (query.trim()) params.set("q", query.trim());
+    const next = `${window.location.pathname}${params.size ? `?${params}` : ""}`;
+    if (next !== `${window.location.pathname}${window.location.search}`) {
+      window.history.replaceState(null, "", next);
+    }
+  }, [view, query]);
 
   const domains = useMemo(() => {
     const set = new Set<string>();
@@ -229,7 +241,7 @@ export function RankingsClient({
                         {paper.codeUrl && <span className="badge badge-neutral">Code</span>}
                         {paper.injectionFlags.length > 0 && (
                           <span className="badge badge-flag">
-                            <ShieldAlert size={11} /> Prompt Injection Stripped
+                            <ShieldAlert size={11} /> Instruction-like text flagged
                           </span>
                         )}
                       </div>

@@ -31,7 +31,7 @@ export default async function BenchmarksPage() {
       {models.length === 0 ? (
         <section className="card">
           <p className="secondary" style={{ margin: 0 }}>
-            No admitted reviews recorded yet (`REFXIV_SEED=false` clean mode). Once reviewers or agents submit findings and humans record micro-audits, model calibration curves will populate automatically here.
+            No counted reviews yet. Once reviewers or agents submit findings and humans record micro-audits, model calibration curves will populate automatically here.
           </p>
         </section>
       ) : (

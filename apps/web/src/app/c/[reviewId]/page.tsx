@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getPublicKeyFingerprint, verifyReceiptSignature } from "@/lib/crypto";
 import { getReviewCertificate } from "@/lib/db";
+import { safeDecode } from "@/lib/params";
 import { CheckCircle2, ShieldAlert } from "lucide-react";
 
 export const dynamic = "force-dynamic";
@@ -22,7 +23,8 @@ export default async function CertificatePage({
   params: Promise<{ reviewId: string }>;
 }) {
   const { reviewId } = await params;
-  const cert = await getReviewCertificate(decodeURIComponent(reviewId));
+  const decodedId = safeDecode(reviewId);
+  const cert = decodedId ? await getReviewCertificate(decodedId) : null;
   if (!cert) notFound();
 
   const { review, paper, task, audits } = cert;
@@ -49,9 +51,13 @@ export default async function CertificatePage({
           <div className="stack-sm">
             <div>
               <span className="muted">Contributor Handle: </span>
-              <Link href={`/u/${review.authorHandle}`} className="font-mono" style={{ fontWeight: 600 }}>
-                @{review.authorHandle}
-              </Link>
+              {review.authStatus === "verified" ? (
+                <Link href={`/u/${review.authorHandle}`} className="font-mono" style={{ fontWeight: 600 }}>
+                  @{review.authorHandle}
+                </Link>
+              ) : (
+                <span className="font-mono">@{review.authorHandle} (identity unverified)</span>
+              )}
             </div>
             <div>
               <span className="muted">Display Name: </span>
@@ -60,7 +66,8 @@ export default async function CertificatePage({
             {review.authorOrcid && (
               <div>
                 <span className="muted">ORCID iD: </span>
-                <span className="font-mono">{review.authorOrcid}</span>
+                <span className="font-mono">{review.authorOrcid}</span>{" "}
+                <span className="muted">(self-reported)</span>
               </div>
             )}
             <div>

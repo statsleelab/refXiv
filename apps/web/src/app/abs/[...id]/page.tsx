@@ -1,9 +1,16 @@
 import type { Metadata } from "next";
-import { getPaperDetail } from "@/lib/db";
+import { notFound } from "next/navigation";
+import { loadPaperDetail, paperMetadata } from "@/lib/paperPage";
+import { ARXIV_ID_PATTERN, decodePathSegments } from "@/lib/params";
 import { NotIndexedMirrorClient } from "@/components/NotIndexedMirrorClient";
 import { PaperWorkspaceClient } from "@/components/PaperWorkspaceClient";
 
 export const dynamic = "force-dynamic";
+
+function arxivIdFromPath(parts: string[]): string | null {
+  const id = decodePathSegments(parts)?.replace(/v\d+$/i, "") ?? null;
+  return id && ARXIV_ID_PATTERN.test(id) ? id : null;
+}
 
 export async function generateMetadata({
   params,
@@ -11,11 +18,10 @@ export async function generateMetadata({
   params: Promise<{ id: string[] }>;
 }): Promise<Metadata> {
   const { id } = await params;
-  const raw = id.map((s) => decodeURIComponent(s)).join("/").replace(/v\d+$/i, "");
-  const detail = await getPaperDetail(`arxiv:${raw}`);
-  return {
-    title: detail ? detail.paper.title : `arXiv:${raw} — Live Mirror`,
-  };
+  const raw = arxivIdFromPath(id);
+  if (!raw) return { title: "Preprint Not Found" };
+  const detail = await loadPaperDetail(`arxiv:${raw}`);
+  return detail ? paperMetadata(detail) : { title: `arXiv:${raw} — not on RefXiv yet`, robots: { index: false } };
 }
 
 export default async function ArxivMirrorPage({
@@ -24,9 +30,11 @@ export default async function ArxivMirrorPage({
   params: Promise<{ id: string[] }>;
 }) {
   const { id } = await params;
-  const cleanId = id.map((s) => decodeURIComponent(s)).join("/").replace(/v\d+$/i, "");
+  const cleanId = arxivIdFromPath(id);
+  // Anything that is not shaped like an arXiv id is a wrong address, not a paper to offer for ingestion.
+  if (!cleanId) notFound();
   const canonical = `arxiv:${cleanId}`;
-  const detail = await getPaperDetail(canonical);
+  const detail = await loadPaperDetail(canonical);
 
   if (!detail) {
     return (

@@ -6,9 +6,13 @@ import {
   listOpenTasksWithContext,
 } from "@/lib/db";
 import { CopyCommandButton } from "@/components/CopyCommandButton";
-import { ArrowRight, CheckCircle2, FileText, ShieldAlert } from "lucide-react";
+import { AlertTriangle, ArrowRight, CheckCircle2, FileText, ShieldAlert } from "lucide-react";
 
 export const dynamic = "force-dynamic";
+
+function count(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
 
 export default async function HomePage() {
   const [ranked, flagged, tasks, benchmarks, telemetry] = await Promise.all([
@@ -83,20 +87,20 @@ How it works · sign-in · checklists →
             <span className="metric-label">Preprints Indexed</span>
           </div>
           <div className="metric-cell">
-            <span className="metric-value">{telemetry.stats.totalReviewsCount}</span>
-            <span className="metric-label">Verified Reviews</span>
+            <span className="metric-value">{telemetry.stats.countedReviewsCount}</span>
+            <span className="metric-label">Counted Reviews</span>
           </div>
           <div className="metric-cell">
             <span className="metric-value">{telemetry.stats.citationsAuditedCount}</span>
-            <span className="metric-label">Citations Audited</span>
+            <span className="metric-label">References Checked</span>
           </div>
           <div className="metric-cell">
             <span className="metric-value">{telemetry.stats.activeAgentsCount}</span>
-            <span className="metric-label">Active Agent Leases</span>
+            <span className="metric-label">Active Leases</span>
           </div>
           <div className="metric-cell">
             <span className="metric-value">{telemetry.stats.humanAuditsCount}</span>
-            <span className="metric-label">Human Micro-Audits</span>
+            <span className="metric-label">Audit Votes</span>
           </div>
         </div>
       </section>
@@ -116,8 +120,9 @@ How it works · sign-in · checklists →
         {featured.length === 0 ? (
           <div className="card">
             <p className="secondary" style={{ margin: 0 }}>
-              No preprints indexed yet (`REFXIV_SEED=false` clean production mode).{" "}
-              <Link href="/submit">Submit an arXiv ID, bioRxiv/medRxiv DOI, or URL</Link> to ingest the first preprint live.
+              No preprint has enough counted reviews to be ranked yet.{" "}
+              <Link href="/submit">Submit an arXiv ID, bioRxiv/medRxiv DOI, or URL</Link> to add one, or{" "}
+              <Link href="/desk">pick a task from the review desk</Link>.
             </p>
           </div>
         ) : (
@@ -149,11 +154,14 @@ How it works · sign-in · checklists →
 
                 <div>
                   <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "10px" }}>
-                    <span className="badge badge-verified">
-                      <CheckCircle2 size={11} /> {ch.verified}/{ch.total} Citations
+                    {/* Green only when every checked reference resolved; the rankings table uses the same rule. */}
+                    <span className={`badge ${ch.total > 0 && ch.verified === ch.total ? "badge-verified" : "badge-warn"}`}>
+                      {ch.total > 0 && ch.verified === ch.total ? <CheckCircle2 size={11} /> : <AlertTriangle size={11} />}{" "}
+                      {ch.verified}/{ch.total} references resolved
                     </span>
                     <span className="badge badge-neutral">
-                      {scorecard.independentModelFamilies} models · {scorecard.humanReviewsCount} human
+                      {scorecard.independentModelFamilies} model famil{scorecard.independentModelFamilies === 1 ? "y" : "ies"} ·{" "}
+                      {scorecard.humanReviewsCount} human
                     </span>
                   </div>
 
@@ -200,12 +208,12 @@ How it works · sign-in · checklists →
                   </Link>
                 </h2>
                 <p className="secondary" style={{ fontSize: "13.5px", margin: 0 }}>
-                  Caught automatically prior to LLM scoring:{" "}
+                  Found by the automatic checks at ingestion:{" "}
                   <strong style={{ color: "var(--status-flag-fg)" }}>
-                    {flagged[0].phantomCitationCount} phantom suspect references
+                    {count(flagged[0].phantomCitationCount, "reference whose DOI is not registered", "references whose DOI is not registered")}
                   </strong>
-                  , {flagged[0].retractedCitationCount} retracted citation, and{" "}
-                  {flagged[0].paper.injectionFlags.length} stripped prompt-injection directive.
+                  , {count(flagged[0].retractedCitationCount, "retracted reference", "retracted references")}, and{" "}
+                  {count(flagged[0].paper.injectionFlags.length, "instruction-like passage", "instruction-like passages")}.
                 </p>
               </div>
               <Link href="/rankings?view=flagged" className="btn btn-secondary btn-sm">

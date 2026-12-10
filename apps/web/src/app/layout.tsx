@@ -3,6 +3,7 @@ import { Inter, JetBrains_Mono, Newsreader } from "next/font/google";
 import { SiteFooter } from "@/components/SiteFooter";
 import { SiteHeader } from "@/components/SiteHeader";
 import { isSeedDemoMode } from "@/lib/db/sqlite";
+import { siteOrigin } from "@/lib/params";
 import "./globals.css";
 
 const newsreader = Newsreader({
@@ -24,6 +25,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(siteOrigin()),
   title: {
     default: "RefXiv — Open Distributed Review for Science",
     template: "%s | RefXiv",

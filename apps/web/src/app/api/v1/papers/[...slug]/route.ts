@@ -7,6 +7,7 @@ import {
   saveUploadedManuscript,
 } from "@/lib/db";
 import { fail, json, limited, preflight } from "@/lib/http";
+import { decodePathSegments } from "@/lib/params";
 import { RebuttalSchema } from "@/lib/schema";
 import { isCountedReview, whyNotCounted } from "@/lib/scoring";
 import { NextResponse, type NextRequest } from "next/server";
@@ -19,7 +20,8 @@ function parsePaperSlug(slugParts: string[]): {
   action: "detail" | "citation-audit" | "rebuttals" | "badge" | "manuscript";
   formatOverride?: "json" | "md";
 } {
-  const joined = slugParts.map((s) => decodeURIComponent(s)).join("/");
+  // A malformed escape cannot name a paper; the empty identifier falls through to "paper_not_found".
+  const joined = decodePathSegments(slugParts) ?? "";
 
   if (joined.endsWith("/citation-audit")) {
     return { paperIdentifier: joined.slice(0, -"/citation-audit".length), action: "citation-audit" };

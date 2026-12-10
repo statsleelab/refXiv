@@ -8,7 +8,6 @@ import { isCountedReview, whyNotCounted } from "@/lib/scoring";
 import type {
   AuthorRebuttal,
   BlindingStatus,
-  DimensionId,
   FindingItem,
   HumanAudit,
   PaperCitation,
@@ -35,6 +34,7 @@ import {
 } from "lucide-react";
 
 type WorkspaceTab = "reviews" | "citations" | "tasks" | "human-review" | "rebuttal";
+type StatusKind = "ok" | "info" | "error";
 
 export function PaperWorkspaceClient({
   initialPaper,
@@ -45,6 +45,7 @@ export function PaperWorkspaceClient({
   initialReviews,
   initialAudits,
   initialRebuttals,
+  initialTaskSlug,
 }: {
   initialPaper: PaperRecord;
   initialScorecard: PaperScorecard;
@@ -54,6 +55,8 @@ export function PaperWorkspaceClient({
   initialReviews: ReviewRecord[];
   initialAudits: HumanAudit[];
   initialRebuttals: AuthorRebuttal[];
+  /** Set when the page was opened for a specific task: the review form starts on it. */
+  initialTaskSlug?: string;
 }) {
   const [paper, setPaper] = useState(initialPaper);
   const [scorecard, setScorecard] = useState(initialScorecard);
@@ -64,10 +67,10 @@ export function PaperWorkspaceClient({
   const [audits, setAudits] = useState(initialAudits);
   const [rebuttals, setRebuttals] = useState(initialRebuttals);
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("reviews");
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialTaskSlug ? "human-review" : "reviews");
   const [scoreMode, setScoreMode] = useState<"calibrated" | "raw">("calibrated");
   const [reviewFilter, setReviewFilter] = useState<"all" | "human" | "ai" | "counted" | "unverified">("all");
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [status, setStatus] = useState<{ kind: StatusKind; text: string } | null>(null);
   const [citationLoading, setCitationLoading] = useState(false);
 
   // Human Review Composer State
@@ -80,21 +83,17 @@ export function PaperWorkspaceClient({
   const [revFindingQuote, setRevFindingQuote] = useState("");
   const signedInAs = useSessionHandle();
   const [revVerdict, setRevVerdict] = useState<ReviewVerdict>("pass_with_concerns");
-  const [revTaskSlug, setRevTaskSlug] = useState<string>(initialTasks[0]?.slug || "");
+  const [revTaskSlug, setRevTaskSlug] = useState<string>(initialTaskSlug || initialTasks[0]?.slug || "");
   const [revSummary, setRevSummary] = useState("");
-  const [revFindingAnchor, setRevFindingAnchor] = useState("Section 2.1, Eq. (1)");
+  const [revFindingAnchor, setRevFindingAnchor] = useState("");
   const [revFindingClaim, setRevFindingClaim] = useState("");
   const [revFindingEvidence, setRevFindingEvidence] = useState("");
   const [revFindingSeverity, setRevFindingSeverity] = useState<FindingItem["severity"]>("major");
   const [revScores, setRevScores] = useState<Record<string, { enabled: boolean; score: number; confidence: number; rationale: string }>>(() => {
     const init: Record<string, { enabled: boolean; score: number; confidence: number; rationale: string }> = {};
-    DIMENSIONS.forEach((d, idx) => {
-      init[d.id] = {
-        enabled: idx < 4,
-        score: 7.5,
-        confidence: 0.85,
-        rationale: "Evaluated directly from manuscript evidence.",
-      };
+    // Nothing is pre-scored: a dimension is only sent when the reviewer ticks it and says why.
+    DIMENSIONS.forEach((d) => {
+      init[d.id] = { enabled: false, score: 5, confidence: 0.5, rationale: "" };
     });
     return init;
   });
@@ -107,6 +106,12 @@ export function PaperWorkspaceClient({
   const [rebVersion, setRebVersion] = useState("v2");
   const [rebText, setRebText] = useState("");
   const [submittingRebuttal, setSubmittingRebuttal] = useState(false);
+
+  /** Feedback is shown in a fixed toast, so it is visible wherever on the page the action happened. */
+  function notify(text: string | null, kind: StatusKind = "info") {
+    setCreatedReceiptUrl(null);
+    setStatus(text ? { kind, text } : null);
+  }
 
   async function refreshPaperState() {
     const res = await fetch(`/api/v1/papers/${paper.canonicalId}`, { cache: "no-store" });
@@ -124,11 +129,11 @@ export function PaperWorkspaceClient({
   }
 
   async function handleMicroAudit(reviewId: string, findingIndex: number, vote: HumanAudit["vote"]) {
-    setStatusMsg(null);
+    notify(null);
     const token = getStoredToken();
     const auditorHandle = token ? undefined : revHandle.trim();
     if (!token && !auditorHandle) {
-      setStatusMsg("Sign in to vote (top right). Votes from signed-in accounts confirm findings; unsigned votes are only shown.");
+      notify("Sign in to vote (top right). Votes from signed-in accounts confirm findings; unsigned votes are only shown.", "error");
       return;
     }
     const res = await fetch(`/api/v1/reviews/${encodeURIComponent(reviewId)}/audit`, {
@@ -144,15 +149,15 @@ export function PaperWorkspaceClient({
     const json = await res.json().catch(() => ({}));
     if (res.ok) {
       await refreshPaperState();
-      setStatusMsg(json.note || `Recorded vote (${vote}) on finding #${findingIndex + 1}.`);
+      notify(json.note || `Recorded vote (${vote}) on finding #${findingIndex + 1}.`, json.counted === false ? "info" : "ok");
     } else {
-      setStatusMsg(`Vote not recorded: ${json.message || json.error || "unknown error"}`);
+      notify(`Vote not recorded: ${json.message || json.error || "unknown error"}`, "error");
     }
   }
 
   async function handleRerunCitations() {
     setCitationLoading(true);
-    setStatusMsg(null);
+    notify(null);
     try {
       const res = await fetch(`/api/v1/papers/${paper.canonicalId}/citation-audit`, {
         method: "POST",
@@ -160,10 +165,10 @@ export function PaperWorkspaceClient({
       });
       if (res.ok) {
         await refreshPaperState();
-        setStatusMsg("Reference check re-run against the DOI and arXiv registries.");
+        notify("Reference check re-run against the DOI and arXiv registries.", "ok");
       } else {
         const json = await res.json().catch(() => ({}));
-        setStatusMsg(json.message || "Sign in to re-run the reference check.");
+        notify(json.message || "Sign in to re-run the reference check.", "error");
       }
     } finally {
       setCitationLoading(false);
@@ -174,7 +179,7 @@ export function PaperWorkspaceClient({
     const token = getStoredToken();
     const handle = token ? undefined : revHandle.trim();
     if (!token && !handle) {
-      setStatusMsg("Sign in (top right) to claim a task.");
+      notify("Sign in (top right) to claim a task.", "error");
       return;
     }
     const res = await fetch("/api/v1/desk/next", {
@@ -190,17 +195,20 @@ export function PaperWorkspaceClient({
     const json = await res.json().catch(() => ({}));
     if (res.ok) {
       await refreshPaperState();
-      setStatusMsg(`Claimed a 15-minute lease as @${json.lease?.handle}.`);
+      // Carry the claim straight into the review form so there is an obvious next step.
+      const claimed = tasks.find((t) => t.id === taskId);
+      if (claimed) setRevTaskSlug(claimed.slug);
+      setActiveTab("human-review");
+      notify(`Claimed a 15-minute lease as @${json.lease?.handle}. The review form below is set to this task.`, "ok");
     } else {
-      setStatusMsg(`Lease error: ${json.message || json.error || "Unable to claim"}`);
+      notify(`Lease error: ${json.message || json.error || "Unable to claim"}`, "error");
     }
   }
 
   async function handleSubmitHumanReview(e: FormEvent) {
     e.preventDefault();
     setSubmittingReview(true);
-    setStatusMsg(null);
-    setCreatedReceiptUrl(null);
+    notify(null);
     try {
       const selectedScores: Record<string, { score: number; confidence: number; rationale: string }> = {};
       for (const [dimId, cfg] of Object.entries(revScores)) {
@@ -208,7 +216,7 @@ export function PaperWorkspaceClient({
           selectedScores[dimId] = {
             score: cfg.score,
             confidence: cfg.confidence,
-            rationale: cfg.rationale || "Grounded manuscript assessment.",
+            rationale: cfg.rationale.trim(),
           };
         }
       }
@@ -248,16 +256,17 @@ export function PaperWorkspaceClient({
       const json = await res.json();
       if (!res.ok) {
         const firstIssue = Array.isArray(json.issues) && json.issues[0] ? ` (${json.issues[0].path?.join(".")}: ${json.issues[0].message})` : "";
-        setStatusMsg(`Submission rejected: ${json.message || json.error || "Check required fields"}${firstIssue}`);
+        notify(`Submission rejected: ${json.message || json.error || "Check required fields"}${firstIssue}`, "error");
         return;
       }
 
-      setCreatedReceiptUrl(json.receipt?.certificateUrl || `/c/${json.reviewId}`);
-      setStatusMsg(
+      notify(
         json.counted
           ? "Review recorded and counted. A signed receipt was issued; points follow when another signed-in person confirms a finding."
-          : `Review recorded, but it does not count: ${json.notCountedReason}. ${(json.notes || [])[0] || ""}`
+          : `Review recorded, but it does not count: ${json.notCountedReason}. ${(json.notes || [])[0] || ""}`,
+        json.counted ? "ok" : "info"
       );
+      setCreatedReceiptUrl(json.receipt?.certificateUrl || `/c/${json.reviewId}`);
       setRevSummary("");
       setRevFindingClaim("");
       setRevFindingEvidence("");
@@ -272,7 +281,7 @@ export function PaperWorkspaceClient({
   async function handleSubmitRebuttal(e: FormEvent) {
     e.preventDefault();
     setSubmittingRebuttal(true);
-    setStatusMsg(null);
+    notify(null);
     try {
       const res = await fetch(`/api/v1/papers/${paper.canonicalId}/rebuttals`, {
         method: "POST",
@@ -287,10 +296,11 @@ export function PaperWorkspaceClient({
       if (res.ok) {
         setRebText("");
         await refreshPaperState();
-        setStatusMsg("Author rebuttal recorded.");
+        notify("Author response recorded.", "ok");
       } else {
-        const err = await res.json();
-        setStatusMsg(`Rebuttal error: ${err.error || "Check input lengths"}`);
+        const err = await res.json().catch(() => ({}));
+        const firstIssue = Array.isArray(err.issues) && err.issues[0] ? ` (${err.issues[0].path?.join(".")}: ${err.issues[0].message})` : "";
+        notify(`Response not recorded: ${err.message || err.error || "check the input lengths"}${firstIssue}`, "error");
       }
     } finally {
       setSubmittingRebuttal(false);
@@ -445,27 +455,24 @@ export function PaperWorkspaceClient({
         </div>
       </section>
 
-      {statusMsg && (
+      {status && (
         <div
           id="paper-status-banner"
-          style={{
-            background: "var(--accent-primary-soft)",
-            border: "1px solid #b8cbe6",
-            borderRadius: "var(--radius-sm)",
-            padding: "12px 16px",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: "12px",
-            flexWrap: "wrap",
-          }}
+          className={`status-toast status-toast-${status.kind}`}
+          role={status.kind === "error" ? "alert" : "status"}
+          aria-live={status.kind === "error" ? "assertive" : "polite"}
         >
-          <span style={{ fontSize: "13.5px", fontWeight: 550, color: "var(--accent-primary)" }}>{statusMsg}</span>
-          {createdReceiptUrl && (
-            <Link href={createdReceiptUrl} className="btn btn-primary btn-sm">
-              <Award size={13} /> View Ed25519 Certificate
-            </Link>
-          )}
+          <span>{status.text}</span>
+          <span style={{ display: "flex", gap: "8px", alignItems: "center", flexShrink: 0 }}>
+            {createdReceiptUrl && (
+              <Link href={createdReceiptUrl} className="btn btn-primary btn-sm">
+                <Award size={13} /> View receipt
+              </Link>
+            )}
+            <button type="button" className="status-toast-close" aria-label="Dismiss message" onClick={() => notify(null)}>
+              ×
+            </button>
+          </span>
         </div>
       )}
 
@@ -626,10 +633,12 @@ export function PaperWorkspaceClient({
 
       {/* Tabbed Workspace */}
       <section>
-        <div className="tabs-row" role="tablist">
+        <div className="tabs-row" role="tablist" aria-label="Paper workspace">
           <button
             type="button"
             id="paper-tab-reviews"
+            role="tab"
+            aria-selected={activeTab === "reviews"}
             className={`tab-btn${activeTab === "reviews" ? " active" : ""}`}
             onClick={() => setActiveTab("reviews")}
           >
@@ -638,6 +647,8 @@ export function PaperWorkspaceClient({
           <button
             type="button"
             id="paper-tab-citations"
+            role="tab"
+            aria-selected={activeTab === "citations"}
             className={`tab-btn${activeTab === "citations" ? " active" : ""}`}
             onClick={() => setActiveTab("citations")}
           >
@@ -646,14 +657,18 @@ export function PaperWorkspaceClient({
           <button
             type="button"
             id="paper-tab-tasks"
+            role="tab"
+            aria-selected={activeTab === "tasks"}
             className={`tab-btn${activeTab === "tasks" ? " active" : ""}`}
             onClick={() => setActiveTab("tasks")}
           >
-            Open Tasks ({tasks.length})
+            Tasks ({tasks.filter((t) => t.status !== "covered").length} open)
           </button>
           <button
             type="button"
             id="paper-tab-human"
+            role="tab"
+            aria-selected={activeTab === "human-review"}
             className={`tab-btn${activeTab === "human-review" ? " active" : ""}`}
             onClick={() => setActiveTab("human-review")}
           >
@@ -662,10 +677,12 @@ export function PaperWorkspaceClient({
           <button
             type="button"
             id="paper-tab-rebuttal"
+            role="tab"
+            aria-selected={activeTab === "rebuttal"}
             className={`tab-btn${activeTab === "rebuttal" ? " active" : ""}`}
             onClick={() => setActiveTab("rebuttal")}
           >
-            Author Rebuttal ({rebuttals.length})
+            Author Response ({rebuttals.length})
           </button>
         </div>
 
@@ -802,22 +819,25 @@ export function PaperWorkspaceClient({
                           not counted: {whyNotCounted(rev)}
                         </span>
                       )}
-                      <Link href={`/u/${rev.authorHandle}`} className="font-mono" style={{ fontSize: "12.5px", fontWeight: 600 }}>
-                        @{rev.authorHandle}
-                      </Link>
-                      {rev.authStatus !== "verified" && (
-                        <span className="muted" style={{ fontSize: "11.5px" }}>(identity unverified)</span>
+                      {rev.authStatus === "verified" ? (
+                        <Link href={`/u/${rev.authorHandle}`} className="font-mono" style={{ fontSize: "12.5px", fontWeight: 600 }}>
+                          @{rev.authorHandle}
+                        </Link>
+                      ) : (
+                        <span className="font-mono muted" style={{ fontSize: "12.5px" }} title="Posted without signing in; the name is unproven">
+                          @{rev.authorHandle} (identity unverified)
+                        </span>
                       )}
                       {rev.authorOrcid && (
-                        <span className="muted font-mono" style={{ fontSize: "11.5px" }}>
-                          ORCID {rev.authorOrcid}
+                        <span className="muted font-mono" style={{ fontSize: "11.5px" }} title="Typed by the reviewer; RefXiv has not checked it">
+                          ORCID {rev.authorOrcid} (self-reported)
                         </span>
                       )}
                     </div>
 
                     <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
                       <span className="font-mono muted" style={{ fontSize: "11.5px" }}>
-                        {rev.agentName} / {rev.modelId}
+                        {rev.agentName} / {rev.modelId} · <time dateTime={rev.createdAt}>{rev.createdAt.slice(0, 10)}</time>
                       </span>
                       <Link href={`/c/${rev.id}`} className="btn btn-ghost btn-sm">
                         <Award size={12} /> Ed25519 Cert
@@ -825,7 +845,7 @@ export function PaperWorkspaceClient({
                     </div>
                   </div>
 
-                  <p style={{ margin: "0 0 12px", lineHeight: 1.6 }}>{rev.summary}</p>
+                  <p style={{ margin: "0 0 12px", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{rev.summary}</p>
 
                   {rev.skillsUsed.length > 0 && (
                     <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "10px" }}>
@@ -845,6 +865,10 @@ export function PaperWorkspaceClient({
                     const confirms = verifiedAudits.filter((a) => a.vote === "confirm" || a.vote === "helpful").length;
                     const disputes = verifiedAudits.filter((a) => a.vote === "dispute").length;
                     const fps = verifiedAudits.filter((a) => a.vote === "false_positive").length;
+                    // The highlight marks the signed-in person's own vote, not "somebody voted".
+                    const myVote = signedInAs
+                      ? verifiedAudits.find((a) => a.auditorHandle.toLowerCase() === signedInAs.toLowerCase())?.vote
+                      : undefined;
                     const sevBadge =
                       f.severity === "verified_positive"
                         ? "badge-verified"
@@ -900,7 +924,8 @@ export function PaperWorkspaceClient({
                           <button
                             type="button"
                             id={`audit-confirm-${rev.id}-${fIdx}`}
-                            className={`audit-btn${confirms > 0 ? " voted-confirm" : ""}`}
+                            className={`audit-btn${myVote === "confirm" || myVote === "helpful" ? " voted-confirm" : ""}`}
+                            aria-pressed={myVote === "confirm" || myVote === "helpful"}
                             onClick={() => handleMicroAudit(rev.id, fIdx, "confirm")}
                           >
                             <ThumbsUp size={12} /> Confirm ({confirms})
@@ -908,7 +933,8 @@ export function PaperWorkspaceClient({
                           <button
                             type="button"
                             id={`audit-dispute-${rev.id}-${fIdx}`}
-                            className={`audit-btn${disputes > 0 ? " voted-dispute" : ""}`}
+                            className={`audit-btn${myVote === "dispute" ? " voted-dispute" : ""}`}
+                            aria-pressed={myVote === "dispute"}
                             onClick={() => handleMicroAudit(rev.id, fIdx, "dispute")}
                           >
                             <ThumbsDown size={12} /> Dispute ({disputes})
@@ -916,7 +942,8 @@ export function PaperWorkspaceClient({
                           <button
                             type="button"
                             id={`audit-fp-${rev.id}-${fIdx}`}
-                            className={`audit-btn${fps > 0 ? " voted-fp" : ""}`}
+                            className={`audit-btn${myVote === "false_positive" ? " voted-fp" : ""}`}
+                            aria-pressed={myVote === "false_positive"}
                             onClick={() => handleMicroAudit(rev.id, fIdx, "false_positive")}
                           >
                             <Flag size={12} /> False Positive ({fps})
@@ -946,18 +973,20 @@ export function PaperWorkspaceClient({
           <div className="stack-md">
             <div className="row-between">
               <p className="secondary" style={{ margin: 0, fontSize: "13.5px" }}>
-                Every reference is cross-checked deterministically against OpenAlex, Crossref, Semantic Scholar, PubMed, and Retraction Watch.
+                Each reference with a DOI or arXiv id is looked up in the DOI and arXiv registries. A lookup shows whether the identifier exists; it does not show that the paper cites it correctly.
               </p>
-              <button
-                type="button"
-                id="rerun-citation-audit-btn"
-                className="btn btn-secondary btn-sm"
-                onClick={handleRerunCitations}
-                disabled={citationLoading}
-              >
-                <RefreshCw size={13} />
-                <span>{citationLoading ? "Re-auditing..." : "Re-run Multi-DB Citation Audit"}</span>
-              </button>
+              {signedInAs && (
+                <button
+                  type="button"
+                  id="rerun-citation-audit-btn"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleRerunCitations}
+                  disabled={citationLoading}
+                >
+                  <RefreshCw size={13} />
+                  <span>{citationLoading ? "Checking…" : "Re-run reference check"}</span>
+                </button>
+              )}
             </div>
 
             <div className="table-wrap">
@@ -974,7 +1003,7 @@ export function PaperWorkspaceClient({
                   {citations.length === 0 ? (
                     <tr>
                       <td colSpan={4} style={{ textAlign: "center", padding: "28px", color: "var(--ink-muted)" }}>
-                        No structured references extracted yet. Run Citation Audit Skill or trigger re-check above.
+                        No reference list has been extracted for this paper yet.
                       </td>
                     </tr>
                   ) : (
@@ -1057,7 +1086,7 @@ export function PaperWorkspaceClient({
                         className="btn btn-secondary btn-sm"
                         onClick={() => handleClaimLease(task.id)}
                       >
-                        Claim Lease ({activeTaskLeases.length} active · {taskReviewsCount} done)
+                        Claim &amp; review ({activeTaskLeases.length} active · {taskReviewsCount} done)
                       </button>
                     </div>
                   </div>
@@ -1242,6 +1271,7 @@ export function PaperWorkspaceClient({
                     id="hr-anchor"
                     className="input font-mono"
                     required
+                    placeholder='e.g. "Section 3.2", "Table 2", "Eq. (4)", or a heading from the paper'
                     value={revFindingAnchor}
                     onChange={(e) => setRevFindingAnchor(e.target.value)}
                   />
@@ -1305,7 +1335,7 @@ export function PaperWorkspaceClient({
 
             <div>
               <strong style={{ fontSize: "13px", display: "block", marginBottom: "8px" }}>
-                Dimension Scores (0–10, check dimensions you directly evaluated)
+                Dimension Scores (optional; 0–10, tick only the dimensions you evaluated and say why)
               </strong>
               <div className="card-grid-3">
                 {DIMENSIONS.map((d) => {
@@ -1359,6 +1389,22 @@ export function PaperWorkspaceClient({
                               }
                             />
                           </div>
+                          <input
+                            className="input"
+                            required
+                            minLength={8}
+                            maxLength={1200}
+                            aria-label={`Why this ${d.shortLabel} score`}
+                            placeholder="Why this score? (required)"
+                            style={{ fontSize: "12.5px" }}
+                            value={st.rationale}
+                            onChange={(e) =>
+                              setRevScores((prev) => ({
+                                ...prev,
+                                [d.id]: { ...prev[d.id], rationale: e.target.value },
+                              }))
+                            }
+                          />
                         </div>
                       )}
                     </div>
@@ -1387,14 +1433,18 @@ export function PaperWorkspaceClient({
                   <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
                     <MessageSquare size={14} />
                     <strong>{rb.authorName}</strong>
-                    {rb.authorOrcid && <span className="badge badge-verified">ORCID {rb.authorOrcid}</span>}
+                    {rb.authorOrcid && (
+                      <span className="badge badge-neutral" title="Typed by the poster; RefXiv has not checked it">
+                        ORCID {rb.authorOrcid} (self-reported)
+                      </span>
+                    )}
                     {rb.linkedVersion && <span className="badge badge-accent">Version: {rb.linkedVersion}</span>}
                   </div>
                   <span className="font-mono muted" style={{ fontSize: "12px" }}>
                     {rb.createdAt.slice(0, 10)}
                   </span>
                 </div>
-                <p style={{ margin: 0, lineHeight: 1.65 }}>{rb.responseMd}</p>
+                <p style={{ margin: 0, lineHeight: 1.65, whiteSpace: "pre-wrap" }}>{rb.responseMd}</p>
               </div>
             ))}
 

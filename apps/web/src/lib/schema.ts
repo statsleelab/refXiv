@@ -112,7 +112,13 @@ export const RebuttalSchema = z.object({
 
 export const IngestPaperSchema = z.object({
   identifier: z.string().min(3).max(400),
-  codeUrl: z.string().max(400).optional().nullable(),
+  // Shown as a link on the paper page, so it has to be a web address and nothing else.
+  codeUrl: z
+    .string()
+    .max(400)
+    .refine((v) => v === "" || /^https?:\/\/[^\s]+$/i.test(v), "codeUrl must be an http(s) URL")
+    .optional()
+    .nullable(),
   domains: z.array(z.string().max(40)).max(6).optional(),
   submittedBy: z.string().max(60).optional(),
 });

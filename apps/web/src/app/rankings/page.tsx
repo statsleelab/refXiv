@@ -18,7 +18,8 @@ export default async function RankingsPage({
   const sp = await searchParams;
   const rows = await getAllPapersWithScorecards({ view: "all" });
   const allowedViews = ["top", "repro", "debated", "trending", "flagged", "all"];
-  const initialView = (allowedViews.includes(sp.view || "") ? sp.view : "top") as
+  // A keyword search with no view named looks through every preprint, not only the eligible ones.
+  const initialView = (allowedViews.includes(sp.view || "") ? sp.view : sp.q ? "all" : "top") as
     | "top"
     | "repro"
     | "debated"
@@ -41,7 +42,9 @@ export default async function RankingsPage({
         </div>
       </section>
 
+      {/* Keyed on the URL's search so a new header search remounts the list with that query. */}
       <RankingsClient
+        key={`${initialView}|${sp.q || ""}`}
         initialRows={rows}
         initialQuery={sp.q || ""}
         initialView={initialView}

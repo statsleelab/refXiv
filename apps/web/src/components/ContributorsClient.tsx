@@ -70,7 +70,11 @@ export function ContributorsClient({
                       <span className="font-mono muted" style={{ fontSize: "12px" }}>
                         @{c.handle}
                       </span>
-                      {c.orcidId && <span className="badge badge-verified">ORCID</span>}
+                      {c.orcidId && (
+                        <span className="badge badge-neutral" title="Typed by the contributor; RefXiv has not checked it">
+                          ORCID (self-reported)
+                        </span>
+                      )}
                     </div>
                     <div className="muted" style={{ fontSize: "12px" }}>
                       {c.affiliation || "Independent"} · {c.country || "Global"}

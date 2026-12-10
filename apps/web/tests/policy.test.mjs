@@ -702,6 +702,21 @@ describe("desk, submission, audits and points (end to end on the data layer)", (
     assert.equal(aud2.totalPoints, 2 * scoring.AUDIT_POINTS);
   });
 
+  test("a profile lists only what the account itself did, not notes posted under its name", async () => {
+    const all = (await store.getAllReviews()).filter((r) => r.authorHandle === "rev-one");
+    assert.ok(all.some((r) => r.authStatus !== "verified"), "fixture: an unverified note exists under this name");
+    const profile = await db.getContributorProfileDetail("Rev-One"); // handles are case-insensitive
+    assert.ok(profile.reviews.length > 0);
+    assert.ok(profile.reviews.every((r) => r.review.authStatus === "verified"));
+    assert.ok(profile.audits.every((a) => a.authStatus === "verified"));
+
+    // A name that only ever appeared on unverified submissions has nothing to show.
+    const claimed = await db.getContributorProfileDetail("nobel-laureate");
+    assert.equal(claimed.reviews.length, 0);
+    assert.equal(claimed.audits.length, 0);
+    assert.equal(claimed.totalPoints, 0);
+  });
+
   test("uploads fill in missing full text but must be the same paper and never overwrite", async () => {
     const bare = { ...(await store.getPaperByIdOrCanonical(canonicalId)), id: "paper-bare", canonicalId: "biorxiv:10.64898/2026.12.01.000001", parsedPacketKey: null, fullTextSource: null, fullTextChars: 0, blindPacketKey: null,
       abstract: "We present a fine-mapping method that models genetic effects across the phenotype distribution and evaluate it in simulations and biobank data." };
@@ -736,5 +751,38 @@ describe("desk, submission, audits and points (end to end on the data layer)", (
     const named = await db.claimTaskFromDesk({ ...who, agentName: "a", modelId: "m", paperId: untexted.canonicalId });
     assert.equal(named.paper.canonicalId, untexted.canonicalId);
     assert.match(named.warning, /cannot count yet/);
+  });
+});
+
+describe("addresses and input hygiene", () => {
+  test("a malformed percent-escape is 'not found', never an exception", async () => {
+    const params = require("../src/lib/params.ts");
+    assert.equal(params.safeDecode("100%"), null);
+    assert.equal(params.safeDecode("arxiv%3A2410.12345"), "arxiv:2410.12345");
+    assert.equal(params.decodePathSegments(["10.1101", "2024.01.01.573000"]), "10.1101/2024.01.01.573000");
+    assert.equal(params.decodePathSegments(["ok", "%E0%A4%A"]), null);
+    assert.equal(await store.getPaperByIdOrCanonical("100%"), null);
+    assert.equal(await db.getPaperDetail("%"), null);
+  });
+
+  test("only arXiv-shaped ids are offered as arXiv papers", () => {
+    const { ARXIV_ID_PATTERN } = require("../src/lib/params.ts");
+    for (const ok of ["2410.12345", "1706.03762", "0704.0001", "hep-th/9901001", "math.AG/0211159"]) {
+      assert.ok(ARXIV_ID_PATTERN.test(ok), ok);
+    }
+    for (const bad of ["hello", "2410.123456789", "../../etc/passwd", "2410.12345v2", "10.1101/2024.01.01.573000"]) {
+      assert.equal(ARXIV_ID_PATTERN.test(bad), false, bad);
+    }
+  });
+
+  test("a repository link must be an http(s) address", () => {
+    const parse = (codeUrl) => schema.IngestPaperSchema.safeParse({ identifier: "2410.12345", codeUrl }).success;
+    assert.equal(parse("https://github.com/org/repo"), true);
+    assert.equal(parse(null), true);
+    assert.equal(parse(undefined), true);
+    assert.equal(parse(""), true);
+    assert.equal(parse("javascript:alert(1)"), false);
+    assert.equal(parse("github.com/org/repo"), false);
+    assert.equal(parse("https://example.org/a b"), false);
   });
 });

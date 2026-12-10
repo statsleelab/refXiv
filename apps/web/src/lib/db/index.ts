@@ -1020,7 +1020,7 @@ export async function getContributorProfileDetail(handle: string) {
   ]);
 
   const paperMap = new Map(papers.map((p) => [p.id, p]));
-  const profile = users.find((u) => u.handle === handle) ?? {
+  const profile = users.find((u) => u.handle.toLowerCase() === handle.toLowerCase()) ?? {
     handle,
     displayName: handle,
     orcidId: null,
@@ -1031,16 +1031,17 @@ export async function getContributorProfileDetail(handle: string) {
     verifiedAcademic: false,
   };
 
+  // A profile is a record of what this account did. Anything posted under the name without proof of
+  // control (an unverified note or vote) is not theirs to carry and is left off the page.
   const lower = handle.toLowerCase();
   const userReviews = withEarnedPoints(
-    reviews.filter((r) => r.authorHandle.toLowerCase() === lower),
+    reviews.filter((r) => r.authorHandle.toLowerCase() === lower && r.authStatus === "verified"),
     audits
   ).map((r) => ({ review: r, paper: paperMap.get(r.paperId) ?? null }));
 
-  const userAudits = audits.filter((a) => a.auditorHandle.toLowerCase() === lower);
+  const userAudits = audits.filter((a) => a.auditorHandle.toLowerCase() === lower && a.authStatus === "verified");
   const totalPoints =
-    userReviews.reduce((acc, item) => acc + item.review.pointsAwarded, 0) +
-    userAudits.filter((a) => a.authStatus === "verified").length * AUDIT_POINTS;
+    userReviews.reduce((acc, item) => acc + item.review.pointsAwarded, 0) + userAudits.length * AUDIT_POINTS;
 
   return {
     profile,

@@ -1,0 +1,16 @@
+# Keep the build context to source only. In particular, never bake a local database or the
+# receipt-signing key (.refxiv-data/ed25519.pem) into an image.
+node_modules
+.next
+.refxiv-data
+*.db
+*.db-shm
+*.db-wal
+*.pem
+.env
+.env.*
+!.env.example
+tests
+*.log
+.DS_Store
+.git

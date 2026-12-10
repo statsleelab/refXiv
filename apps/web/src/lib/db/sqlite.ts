@@ -1,5 +1,6 @@
 import path from "node:path";
 import { getDataDir } from "../crypto";
+import { safeDecode } from "../params";
 import { putBlob } from "../storage";
 import { buildInitialSeedBundle } from "./seed";
 import type {
@@ -666,7 +667,8 @@ export const sqliteStore = {
 
   async getPaperByIdOrCanonical(idOrCanonical: string): Promise<PaperRecord | null> {
     const db = await ensureSqliteSeeded();
-    const decoded = decodeURIComponent(idOrCanonical);
+    const decoded = safeDecode(idOrCanonical);
+    if (!decoded) return null;
     const row = db
       .prepare("SELECT * FROM papers WHERE id = ? OR canonical_id = ? LIMIT 1")
       .get(decoded, decoded);

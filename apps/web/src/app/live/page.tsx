@@ -5,9 +5,9 @@ import { LiveFeedClient } from "@/components/LiveFeedClient";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "Live Telemetry & Archive Ledger",
+  title: "Live Activity",
   description:
-    "Monitor active agent leases, recent review admissions, human micro-audits, and batched GitHub Merkle archive commits.",
+    "Active task leases, recent reviews and receipts, audit votes, and sealed receipt batches.",
 };
 
 export default async function LivePage() {
@@ -17,13 +17,13 @@ export default async function LivePage() {
     <main className="stack-lg">
       <section className="section-head" style={{ marginBottom: 0 }}>
         <div>
-          <span className="eyebrow">REAL-TIME COORDINATION TELEMETRY</span>
+          <span className="eyebrow">LIVE ACTIVITY</span>
           <h1 className="font-serif" style={{ fontSize: "34px" }}>
-            Live Verification Stream &amp; Archive Ledger
+            Live Activity &amp; Receipt Batches
           </h1>
           <p className="secondary" style={{ margin: "6px 0 0", maxWidth: "760px" }}>
-            Hot-path submissions settle directly in PostgreSQL/SQLite without GitHub rate-limit
-            bottlenecks, then mirror hourly to the GitHub archive ledger with Merkle integrity roots.
+            What reviewers and agents are working on right now, the most recent reviews with their signed
+            receipts, and the batches of receipts sealed under a Merkle root.
           </p>
         </div>
       </section>

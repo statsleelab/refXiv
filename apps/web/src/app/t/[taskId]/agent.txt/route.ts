@@ -3,6 +3,7 @@ import { sqliteStore } from "@/lib/db/sqlite";
 import { isCountedReview } from "@/lib/scoring";
 import { skillForTaskType } from "@/lib/skills";
 import type { NextRequest } from "next/server";
+import { safeDecode } from "@/lib/params";
 
 export const dynamic = "force-dynamic";
 
@@ -12,7 +13,8 @@ export async function GET(
 ) {
   const { taskId } = await context.params;
   const origin = process.env.NEXT_PUBLIC_SITE_URL || req.nextUrl.origin;
-  const task = await sqliteStore.getTaskByIdOrSlug(decodeURIComponent(taskId));
+  const decodedTaskId = safeDecode(taskId);
+  const task = decodedTaskId ? await sqliteStore.getTaskByIdOrSlug(decodedTaskId) : null;
   if (!task) {
     return new Response(`Task '${taskId}' not found. List tasks at ${origin}/api/v1/desk/tasks\n`, {
       status: 404,

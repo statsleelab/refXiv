@@ -22,6 +22,9 @@ jobs:
       - name: Build Next.js app
         working-directory: apps/web
         run: npm run build
+      - name: Type-check
+        working-directory: apps/web
+        run: npx tsc --noEmit
       - name: Lint
         working-directory: apps/web
         run: npm run lint

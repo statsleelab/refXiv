@@ -79,6 +79,7 @@ export function SubmitPreprintClient() {
             <span style={{ fontSize: "13px", fontWeight: 600 }}>Code / Data Repository (optional)</span>
             <input
               id="ingest-code-input"
+              type="url"
               className="input"
               placeholder="https://github.com/..."
               value={codeUrl}

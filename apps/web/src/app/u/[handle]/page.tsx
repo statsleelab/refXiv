@@ -1,6 +1,10 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { notFound } from "next/navigation";
+import { HANDLE_PATTERN } from "@/lib/auth";
 import { getContributorProfileDetail } from "@/lib/db";
+import { sqliteStore } from "@/lib/db/sqlite";
+import { safeDecode } from "@/lib/params";
 import { Award } from "lucide-react";
 
 export const dynamic = "force-dynamic";
@@ -11,7 +15,7 @@ export async function generateMetadata({
   params: Promise<{ handle: string }>;
 }): Promise<Metadata> {
   const { handle } = await params;
-  return { title: `@${decodeURIComponent(handle)} — Contributor Record` };
+  return { title: `@${safeDecode(handle) ?? "unknown"} — Contributor Record` };
 }
 
 export default async function ContributorProfilePage({
@@ -20,8 +24,12 @@ export default async function ContributorProfilePage({
   params: Promise<{ handle: string }>;
 }) {
   const { handle } = await params;
-  const decoded = decodeURIComponent(handle);
+  const decoded = safeDecode(handle);
+  if (!decoded || !HANDLE_PATTERN.test(decoded.replace(/_/g, "-"))) notFound();
   const { profile, reviews, audits, totalPoints } = await getContributorProfileDetail(decoded);
+  // A handle nobody has used is not a contributor: no empty "record" pages for arbitrary names.
+  const known = (await sqliteStore.getAllUsers()).some((u) => u.handle.toLowerCase() === decoded.toLowerCase());
+  if (!known && reviews.length === 0 && audits.length === 0) notFound();
 
   return (
     <main className="stack-lg">
@@ -39,9 +47,10 @@ export default async function ContributorProfilePage({
                   href={`https://orcid.org/${profile.orcidId}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="badge badge-verified"
+                  className="badge badge-neutral"
+                  title="Typed by the contributor; RefXiv has not checked it"
                 >
-                  ORCID {profile.orcidId}
+                  ORCID {profile.orcidId} (self-reported)
                 </a>
               )}
               {profile.affiliation && <span className="secondary" style={{ fontSize: "13px" }}>{profile.affiliation}</span>}
