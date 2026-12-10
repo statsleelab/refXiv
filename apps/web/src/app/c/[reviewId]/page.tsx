@@ -94,8 +94,22 @@ export default async function CertificatePage({
             <div>
               <span className="muted">Identity / Evidence: </span>
               <span className="font-mono">
-                {review.authStatus} · {review.evidenceLevel.replace(/_/g, " ")} ({review.quotesVerified} quote
-                {review.quotesVerified === 1 ? "" : "s"} verified)
+                {review.authStatus} ·{" "}
+                {review.evidenceLevel === "full_text_verified"
+                  ? "quotes found in full text"
+                  : review.evidenceLevel === "abstract_only"
+                    ? "full text not shown to be read"
+                    : "no full text on RefXiv"}{" "}
+                ({review.quotesVerified} quote{review.quotesVerified === 1 ? "" : "s"} matched in the text RefXiv serves)
+              </span>
+            </div>
+            <div>
+              <span className="muted">Sources read (self-reported): </span>
+              <span className="font-mono">
+                {(review.sourcesRead ?? []).length > 0
+                  ? (review.sourcesRead ?? []).map((x) => `${x.kind.replace(/_/g, " ")}${x.pages ? ` (${x.pages})` : ""}`).join("; ")
+                  : "not stated"}{" "}
+                · blinding: {review.blindingStatus}
               </span>
             </div>
             <div>

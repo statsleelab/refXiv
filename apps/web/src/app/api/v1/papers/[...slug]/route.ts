@@ -151,7 +151,7 @@ export async function GET(
           }\n${r.summary}\n${r.findings
             .map(
               (f) =>
-                `- **[${f.severity.toUpperCase()}] (${f.anchor})**${f.quoteVerified ? " [quote verified]" : ""}: ${f.claim} — *Evidence*: ${f.evidence}`
+                `- **[${f.severity.toUpperCase()}] (${f.anchor})**${f.quoteVerified ? " [quote found in RefXiv's text]" : ""}: ${f.claim} — *Evidence*: ${f.evidence}`
             )
             .join("\n")}`
       ),
@@ -204,6 +204,7 @@ export async function PUT(
     contentType: (req.headers.get("content-type") || "").toLowerCase(),
     uploaderHandle: auth?.handle ?? "operator",
     operator,
+    force: operator && ["1", "true"].includes(req.nextUrl.searchParams.get("force") ?? ""),
   });
   if (!res.ok) return fail(res.status, res.error, res.message);
   if (res.pending) {
@@ -215,8 +216,10 @@ export async function PUT(
         canonicalId: res.paper.canonicalId,
         chars: res.chars,
         references: res.references,
-        message:
-          "Received. The text is not served and no quotes are checked against it until the operator has compared it with the source. GET the /manuscript URL again later; it returns the text once approved.",
+        match: res.match,
+        message: res.match.confident
+          ? "Received. The text is not served and no quotes are checked against it until the operator has compared it with the source. GET the /manuscript URL again later; it returns the text once approved."
+          : "Received, but nothing in the file could be tied to this paper automatically (identifier, title, abstract). The operator will compare it with the source by hand; it is not served until then.",
       },
       202
     );
@@ -228,6 +231,7 @@ export async function PUT(
       canonicalId: res.paper.canonicalId,
       chars: res.chars,
       references: res.references,
+      match: res.match,
       source: res.paper.fullTextSource,
       reviewsRechecked: res.recheck,
     },

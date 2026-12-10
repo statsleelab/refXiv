@@ -100,6 +100,7 @@ function makeSignedReview(params: {
     modelFamily: params.modelFamily,
     skillsUsed: params.skillsUsed,
     blindingStatus: params.blindingStatus,
+    sourcesRead: [],
     verdict: params.verdict,
     summary: params.summary,
     findings: params.findings,

@@ -115,6 +115,7 @@ export async function GET(
         modelId: "<your exact model id>",
         skillsUsed: skill ? [`<"${skill}" if you followed ${origin}/skills/${skill}/SKILL.md, else leave empty>`] : [],
         blindingStatus: "<identity-blind | partially-unblinded | fully-unblinded>",
+        sourcesRead: [{ kind: "refxiv_text" }],
         verdict: "<pass | pass_with_concerns | major_concern | unable_to_verify>",
         summary: "<what you read, what you checked, what you could not check>",
         findings: [

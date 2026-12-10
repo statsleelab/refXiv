@@ -15,6 +15,56 @@ export interface ManuscriptText {
   references: string[];
   /** Where the text came from, e.g. "arxiv-html", "jats-xml", "pdf", "europepmc-xml", "upload". */
   source: string;
+  /** True when automatic removal of author details is known to be incomplete for this text. */
+  identityResidue?: boolean;
+  /** Which converter produced the text. Absent on text stored before converters were versioned (version 1). */
+  converterVersion?: number;
+  convertedAt?: string;
+  /** Media type of the uploaded file kept beside this text, so that it can be converted again later. */
+  originalContentType?: string;
+  /** The last attempt to convert this text again with the current converter, when it did not succeed. */
+  reconversion?: { status: ReconversionFailure; at: string; note: string };
+}
+
+/**
+ * Raised whenever a converter change alters what a stored text would contain (identity removal,
+ * body preservation). Text stored by an older version is served with a warning until it has been
+ * converted again from its original.
+ *   1  up to release 054d545: a PDF page holding an e-mail address could be dropped whole, and PDF
+ *      title blocks without an "Abstract" heading were kept
+ *   2  title block removed by line, body preserved, contacts redacted, residue reported
+ */
+export const CONVERTER_VERSION = 2;
+
+export type ReconversionFailure =
+  /** The text came from an upload made before originals were kept; the file must be uploaded again. */
+  | "needs_original"
+  /** The source did not serve the file this time. Safe to try again later. */
+  | "source_unavailable"
+  /** What the source served now could not be tied to the paper, or states another version. */
+  | "mismatch"
+  /** The new conversion is much shorter than the stored text; a person should look before it replaces it. */
+  | "needs_review";
+
+export function isLegacyConversion(ms: { converterVersion?: number } | null | undefined): boolean {
+  return Boolean(ms) && (ms!.converterVersion ?? 1) < CONVERTER_VERSION;
+}
+
+/** What a converter returns before the text is stored. */
+export interface ConvertedManuscript {
+  text: string;
+  references: string[];
+  /**
+   * The start of the document as it was before the title block was removed. It is used only to
+   * check that an upload is the right paper and is never stored or served.
+   */
+  frontMatter?: string;
+  identityResidue?: boolean;
+}
+
+export interface ConvertOptions {
+  /** Author names from the paper's metadata; they let the converter find the author block. */
+  authors?: string[];
 }
 
 export const MAX_MANUSCRIPT_CHARS = 900_000;
@@ -210,17 +260,83 @@ function stripReferenceLabel(entry: string): string {
     .trim();
 }
 
-const IDENTITY_SECTION =
-  /^(\d+(\.\d+)*\.?\s+)?(acknowledge?ments?|author(s'|s’|s)? contributions?|credit author(ship)? (contribution )?statement|funding( information| sources?| statement)?|competing interests?|conflicts? of interests?|declaration of (competing )?interests?|disclosure statement|disclosures?|author information|financial (support|disclosure))\b/i;
+const IDENTITY_HEADINGS =
+  "acknowledge?ments?|author(s'|s’|s)? contributions?|credit author(ship)? (contribution )?statement|funding( information| sources?| statement)?|competing interests?|conflicts? of interests?|declaration of (competing )?interests?|disclosure statement|disclosures?|author information|financial (support|disclosure)";
+const IDENTITY_SECTION = new RegExp(`^(\\d+(\\.\\d+)*\\.?\\s+)?(${IDENTITY_HEADINGS})\\b`, "i");
+/** The same headings when they are the whole line, which is how a PDF text layer shows a heading. */
+const IDENTITY_HEADING_LINE = new RegExp(`^(\\d+(\\.\\d+)*\\.?\\s+)?(${IDENTITY_HEADINGS})\\s*[:.]?\\s*$`, "i");
 const AFFILIATION_LINE =
-  /(corresponding authors?|\b(department|school|institute|faculty|college|division|laboratory|centre|center) (of|for)\b|\buniversity\b.*\b\d{4,6}\b)/i;
+  /(corresponding authors?|\b(department|school|institute|faculty|college|division|laboratory|centre|center|committee) (of|for|on)\b|\buniversity\b.*\b\d{4,6}\b)/i;
+const AUTHOR_NOTE =
+  /(corresponding authors?|equal(ly)? contribut|contributed equally|these authors contributed|(present|current) address|work (was )?(done|performed) (while|at|during))/i;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Not preceded by "/", "." or a digit, so that a DOI suffix shaped like an iD is left alone.
+const ORCID_ID = /(https?:\/\/orcid\.org\/|(?<![\d/.-]))\d{4}-\d{4}-\d{4}-\d{3}[\dX](?![\d-])/g;
+
+function hasEmail(text: string): boolean {
+  EMAIL.lastIndex = 0;
+  const found = EMAIL.test(text);
+  EMAIL.lastIndex = 0;
+  return found;
+}
+
+export function redactContacts(text: string): string {
+  return text.replace(EMAIL, "[REDACTED_EMAIL]").replace(ORCID_ID, "[REDACTED_ORCID]");
+}
+
+/**
+ * A line of running text: several words, most of them starting in lower case. Author lists and
+ * affiliations are mostly capitalised words, so they fail this test and body sentences pass it.
+ */
+function isProseLine(line: string): boolean {
+  const words = line.trim().split(/\s+/).filter((w) => /\p{L}/u.test(w));
+  if (words.length < 8) return false;
+  return words.filter((w) => /^[^\p{L}]*\p{Ll}/u.test(w)).length / words.length >= 0.6;
+}
+
+/** Family names from metadata ("Given Family" or "Family, Given"); short ones are too ambiguous to use. */
+export function authorFamilyNames(authors: string[] | undefined): string[] {
+  const out = new Set<string>();
+  for (const a of authors ?? []) {
+    const raw = a.includes(",") ? a.split(",")[0] : a.trim().split(/\s+/).pop() ?? "";
+    const name = raw.replace(/[^\p{L}'’-]/gu, "");
+    if (name.length >= 4) out.add(name);
+  }
+  return Array.from(out);
+}
+
+function countAuthorNames(text: string, names: string[]): number {
+  return names.filter((n) =>
+    new RegExp(`(^|[^\\p{L}])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{Ll}])`, "u").test(text)
+  ).length;
+}
+
+/**
+ * True when the start of a converted text still looks like it names the authors: a contact detail
+ * survived, or the author family names known from metadata appear together near the top. It is a
+ * warning for reviewers, not proof; a paper that cites its authors' earlier work early can trip it.
+ */
+export function hasIdentityResidue(text: string, authors: string[] | undefined): boolean {
+  const head = text.slice(0, 3000);
+  if (hasEmail(head)) return true;
+  const names = authorFamilyNames(authors);
+  if (names.length === 0) return false;
+  // Names inside a sentence are citations of earlier work; an author block is not running text.
+  const blocks = head
+    .split("\n")
+    .filter((line) => !isProseLine(line) && line.length <= 400)
+    .join("\n");
+  return countAuthorNames(blocks, names) >= Math.min(2, names.length);
+}
 
 /**
  * Best-effort identity removal on converted text: drops acknowledgement / contribution / funding /
  * disclosure sections, affiliation and corresponding-author paragraphs near the top, and e-mail
  * addresses. It does not touch names inside the body or the reference list (self-citations stay),
  * so reviewers are still asked not to research the authors.
+ *
+ * Only short paragraphs are dropped whole. A long block that happens to hold a contact detail (a
+ * PDF page arrives as one block) is filtered line by line, and running text is never dropped.
  */
 export function stripIdentityBlocks(text: string): string {
   const lines = text.split("\n");
@@ -248,12 +364,20 @@ export function stripIdentityBlocks(text: string): string {
   for (const para of paragraphs) {
     const inHead = offset < headLimit;
     offset += para.length + 2;
-    if (inHead && !para.startsWith("#") && (EMAIL.test(para) || AFFILIATION_LINE.test(para))) {
-      EMAIL.lastIndex = 0;
+    if (!inHead || para.startsWith("#")) {
+      out.push(redactContacts(para));
       continue;
     }
-    EMAIL.lastIndex = 0;
-    out.push(para.replace(EMAIL, "[REDACTED_EMAIL]"));
+    if (para.length <= 600 && !para.includes("\n")) {
+      if (hasEmail(para) || AFFILIATION_LINE.test(para)) continue;
+      out.push(redactContacts(para));
+      continue;
+    }
+    const body = para
+      .split("\n")
+      .filter((line) => isProseLine(line) || !(hasEmail(line) || AFFILIATION_LINE.test(line)))
+      .join("\n");
+    if (body.trim()) out.push(redactContacts(body));
   }
   return out.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -265,7 +389,7 @@ export function stripIdentityBlocks(text: string): string {
 const HTML_SKIP_CLASS =
   /\b(ltx_authors|ltx_author_notes|ltx_role_affiliation|ltx_role_email|ltx_role_thanks|ltx_contact|ltx_creator|ltx_dates|ltx_acknowledgements?|ltx_bib_cited|ltx_page_footer|ltx_page_header|ltx_pagination|package-alerts|header-message|ltx_page_logo|ltx_TOC)\b/;
 
-export function htmlToManuscript(html: string): { text: string; references: string[] } {
+export function htmlToManuscript(html: string, opts: ConvertOptions = {}): ConvertedManuscript {
   const article = html.match(/<article[\s\S]*<\/article>/i);
   const body = article ? article[0] : html.replace(/^[\s\S]*?<body[^>]*>/i, "").replace(/<\/body>[\s\S]*$/i, "");
 
@@ -297,9 +421,12 @@ export function htmlToManuscript(html: string): { text: string; references: stri
       return /^https?:\/\/((dx\.)?doi\.org|arxiv\.org)\//i.test(href) ? ` ${href} ` : null;
     },
   });
+  const text = stripIdentityBlocks(res.text);
   return {
-    text: stripIdentityBlocks(res.text),
+    text,
     references: res.references.map(stripReferenceLabel).filter((r) => r.length > 8),
+    frontMatter: res.text.slice(0, 8000),
+    identityResidue: hasIdentityResidue(text, opts.authors),
   };
 }
 
@@ -331,7 +458,7 @@ const JATS_SKIP = new Set([
   "label",
 ]);
 
-export function jatsToManuscript(xml: string): { text: string; references: string[] } {
+export function jatsToManuscript(xml: string, opts: ConvertOptions = {}): ConvertedManuscript {
   const res = walkMarkup(xml, {
     skip: (tag) => JATS_SKIP.has(tag),
     heading: (tag, _attrs, stack) => {
@@ -358,9 +485,12 @@ export function jatsToManuscript(xml: string): { text: string; references: strin
       return " ";
     },
   });
+  const text = stripIdentityBlocks(res.text);
   return {
-    text: stripIdentityBlocks(res.text),
+    text,
     references: res.references.map(stripReferenceLabel).filter((r) => r.length > 8),
+    frontMatter: res.text.slice(0, 8000),
+    identityResidue: hasIdentityResidue(text, opts.authors),
   };
 }
 
@@ -388,20 +518,196 @@ export function splitReferenceSection(text: string): string[] {
   return [];
 }
 
-export async function pdfToManuscript(data: Uint8Array): Promise<{ text: string; references: string[] }> {
-  const { extractText, getDocumentProxy } = await import("unpdf");
-  const pdf = await getDocumentProxy(data);
-  const { text: pages } = await extractText(pdf, { mergePages: false });
-  const cleaned = (pages as string[]).map((p) => p.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim());
+/** "Abstract" may run on into its text; the other headings count only when they are a short line of their own. */
+const PDF_BODY_START = /^(Abstract|ABSTRACT)\b|^((\d+|[IVX]+)\.?\s+)?(Summary|SUMMARY|Introduction|INTRODUCTION|Background|BACKGROUND)\b[^.]{0,60}$/;
+/** Lines that preprint servers stamp on every page; they are noise, not manuscript text. */
+const PREPRINT_STAMP =
+  /(copyright holder for this preprint|not certified by peer review|\b(bioRxiv|medRxiv) preprint\b|made available under a\b|^\.?\s*CC[- ](BY|0)[^\n]{0,40}International licen[sc]e)/i;
+const PDF_NEXT_SECTION =
+  /^((\d+|[IVX]+)\.?\s+)?(references|bibliography|literature cited|works cited|supplementa(l|ry)( (information|materials?|data|figures?|tables?))?|supporting information|data( and code)? availability( statement)?|code availability|availability of data.*|appendi(x|ces)\b.*|methods|materials and methods|figure legends?|figures|tables|abbreviations|ethics( statement| approval.*)?|additional information)\s*[:.]?\s*$/i;
+const PAGE_MARKER = /^\[page \d+\]$/;
+/** A title block longer than this is not believable; the cut is abandoned rather than risk the body. */
+const MAX_TITLE_BLOCK_CHARS = 4000;
 
-  // Best-effort removal of the title block: everything on page 1 before the abstract heading.
-  if (cleaned.length > 0) {
-    const first = cleaned[0];
-    const idx = first.search(/(^|\n)\s*(abstract|summary)\b/i);
-    if (idx > 0 && idx < 4000) cleaned[0] = first.slice(idx).trim();
+function lowerShare(line: string): { words: number; share: number } {
+  const words = line.trim().split(/\s+/).filter((w) => /\p{L}/u.test(w));
+  return { words: words.length, share: words.length ? words.filter((w) => /^[^\p{L}]*\p{Ll}/u.test(w)).length / words.length : 0 };
+}
+
+/** Running text that starts at line `i`: also true in a narrow column, where single lines are too short to judge. */
+function proseStartsAt(lines: string[], i: number): boolean {
+  const window = lines.slice(i, i + 4);
+  if (window.length < 3) return false;
+  let words = 0;
+  for (const line of window) {
+    const s = lowerShare(line);
+    if (s.words < 3 || s.share < 0.5 || hasEmail(line) || AFFILIATION_LINE.test(line) || AUTHOR_NOTE.test(line)) return false;
+    words += s.words;
   }
-  const text = cleaned.map((p, i) => `[page ${i + 1}]\n${p}`).join("\n\n");
-  return { text, references: splitReferenceSection(cleaned.join("\n")) };
+  return words >= 20 && lowerShare(window.join(" ")).share >= 0.65;
+}
+
+/**
+ * Removes the title block from the first page of a PDF's text and nothing else. The body starts at
+ * an Abstract / Summary / Introduction heading or at the first run of running text, whichever comes
+ * first; a page with neither is a cover page or part of a long author list and is dropped whole. After that point a line is
+ * dropped only if it is clearly an author detail (a contact, an author note, the author list, or an
+ * affiliation right under the title) and is not running text. `uncertain` is set when the block
+ * found was too long to be a title block, in which case nothing is cut.
+ */
+export function stripPdfFrontMatter(page: string, authors: string[] | undefined): { text: string; uncertain: boolean } {
+  const names = authorFamilyNames(authors);
+  const lines = page.split("\n");
+  let heading = -1;
+  let prose = -1;
+  let seen = 0;
+  for (let i = 0; i < lines.length && seen < 6000; i += 1) {
+    const l = lines[i].trim();
+    seen += l.length + 1;
+    // A first line such as "Introduction to X" is the paper's title, not a section heading.
+    if (heading < 0 && PDF_BODY_START.test(l) && !(i === 0 && l.split(/\s+/).length > 2)) heading = i;
+    if (prose < 0 && proseStartsAt(lines, i)) prose = i;
+    if (heading >= 0 && prose >= 0) break;
+  }
+  let start = heading >= 0 && prose >= 0 ? Math.min(heading, prose) : Math.max(heading, prose);
+  // No heading and no running text anywhere on the page: a cover page, or one page of a long
+  // author and affiliation list.
+  if (start < 0 && (page.length < 2500 || !lines.some((_, i) => proseStartsAt(lines, i)))) return { text: "", uncertain: false };
+  let uncertain = start < 0;
+  if (start > 0 && lines.slice(0, start).join("\n").length > MAX_TITLE_BLOCK_CHARS) {
+    start = 0;
+    uncertain = true;
+  }
+  const body = start > 0 ? lines.slice(start) : lines;
+  const text = body
+    .filter((line, i) => {
+      // "Copyright: © 2016 Family et al. This is an open…" reads like a sentence but names the authors.
+      if (/©|^copyright\b/i.test(line.trim()) && countAuthorNames(line, names) >= 1) return false;
+      if (isProseLine(line)) return true;
+      if (hasEmail(line) || AUTHOR_NOTE.test(line) || countAuthorNames(line, names) >= 2) return false;
+      return !(i < 15 && AFFILIATION_LINE.test(line));
+    })
+    .join("\n")
+    .trim();
+  return { text, uncertain };
+}
+
+/**
+ * Drops acknowledgement / contribution / funding / disclosure sections from PDF text, where a
+ * heading is just a short line. A section is removed only when its end is found (the next known
+ * heading, or the end of the document) within a plausible length; otherwise it is left in place and
+ * `uncertain` is set, because cutting blindly could remove the body.
+ */
+export function stripPdfIdentitySections(text: string): { text: string; uncertain: boolean } {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let uncertain = false;
+  // These sections close a paper. Earlier in the text the same words head an ordinary subsection
+  // ("Funding information" as a kind of metadata, say), which must stay.
+  const backMatterFrom = text.length * 0.55;
+  let offset = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const l = lines[i].trim();
+    const at = offset;
+    offset += lines[i].length + 1;
+    if (at < backMatterFrom || l.length > 70 || !IDENTITY_HEADING_LINE.test(l)) {
+      out.push(lines[i]);
+      continue;
+    }
+    let end = -1;
+    let chars = 0;
+    let j = i + 1;
+    for (; j < lines.length && chars < 3500; j += 1) {
+      const t = lines[j].trim();
+      if (PDF_NEXT_SECTION.test(t)) {
+        end = j;
+        break;
+      }
+      if (!IDENTITY_HEADING_LINE.test(t) && !PAGE_MARKER.test(t)) chars += t.length + 1;
+    }
+    if (end < 0 && j >= lines.length) end = lines.length;
+    if (end < 0) {
+      uncertain = true;
+      out.push(lines[i]);
+      continue;
+    }
+    for (let k = i; k < end; k += 1) {
+      if (PAGE_MARKER.test(lines[k].trim())) out.push(lines[k]);
+      if (k > i) offset += lines[k].length + 1;
+    }
+    i = end - 1;
+  }
+  return { text: out.join("\n"), uncertain };
+}
+
+/**
+ * A running header that names the authors ("Title · Family, Family, Family") repeats on most pages.
+ * Lines that carry two or more author family names and occur on several pages are removed.
+ */
+function dropAuthorRunningHeaders(pages: string[], authors: string[] | undefined): string[] {
+  const names = authorFamilyNames(authors);
+  if (names.length < 2) return pages;
+  const key = (line: string) => line.replace(/\d+/g, "").replace(/\s+/g, " ").trim();
+  const counts = new Map<string, number>();
+  for (const page of pages) {
+    const seen = new Set<string>();
+    for (const line of page.split("\n")) {
+      const k = key(line);
+      if (k.length < 8 || k.length > 160 || seen.has(k) || isProseLine(line) || countAuthorNames(line, names) < 2) continue;
+      seen.add(k);
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+  }
+  const repeated = new Set(Array.from(counts.entries()).filter(([, n]) => n >= 2).map(([k]) => k));
+  if (repeated.size === 0) return pages;
+  return pages.map((page) =>
+    page
+      .split("\n")
+      .filter((line) => !repeated.has(key(line)))
+      .join("\n")
+  );
+}
+
+export async function pdfToManuscript(data: Uint8Array, opts: ConvertOptions = {}): Promise<ConvertedManuscript> {
+  const { extractText, getDocumentProxy } = await import("unpdf");
+  // pdf.js takes ownership of the buffer it is given, which would leave the caller's copy empty.
+  const pdf = await getDocumentProxy(data.slice());
+  const { text: pages } = await extractText(pdf, { mergePages: false });
+  const raw = (pages as string[]).map((p) => p.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim());
+  const stamped = raw.map((p) =>
+    p
+      .split("\n")
+      .filter((line) => !PREPRINT_STAMP.test(line))
+      .join("\n")
+      .trim()
+  );
+  const references = splitReferenceSection(stamped.join("\n"));
+  const paginate = (list: string[]) => list.map((p, i) => `[page ${i + 1}]\n${redactContacts(p)}`).join("\n\n");
+  const frontMatter = raw.slice(0, 2).join("\n").slice(0, 8000);
+
+  // The title block is on the first page; a cover page or a long author list pushes it further.
+  const cleaned = dropAuthorRunningHeaders(stamped, opts.authors);
+  let uncertain = false;
+  for (let i = 0; i < Math.min(cleaned.length - 1, 3); i += 1) {
+    const front = stripPdfFrontMatter(cleaned[i], opts.authors);
+    cleaned[i] = front.text;
+    uncertain = uncertain || front.uncertain;
+    if (front.text !== "") break;
+  }
+  const sections = stripPdfIdentitySections(paginate(cleaned));
+
+  // Body preservation: identity removal takes out a title block and a few short sections. If much
+  // more than that is gone, the heuristics misread this layout, and the full text is kept instead.
+  const before = stamped.join("\n").length;
+  if (before > 0 && sections.text.length < before * 0.8) {
+    return { text: paginate(stamped), references, frontMatter, identityResidue: true };
+  }
+  return {
+    text: sections.text,
+    references,
+    frontMatter,
+    identityResidue: uncertain || sections.uncertain || hasIdentityResidue(sections.text.replace(/\[page \d+\]\n?/g, ""), opts.authors),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -430,24 +736,43 @@ function isPdf(bytes: Uint8Array): boolean {
   return bytes.length > 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
 }
 
-function usable(m: { text: string; references: string[] }): boolean {
+function usable(m: ConvertedManuscript): boolean {
   return m.text.length >= 4000;
 }
 
-function cap(m: { text: string; references: string[] }, source: string): ManuscriptText {
-  return { text: m.text.slice(0, MAX_MANUSCRIPT_CHARS), references: m.references.slice(0, 600), source };
+function cap(m: ConvertedManuscript, source: string): ManuscriptText {
+  return {
+    text: m.text.slice(0, MAX_MANUSCRIPT_CHARS),
+    references: m.references.slice(0, 600),
+    source,
+    ...(m.identityResidue ? { identityResidue: true } : {}),
+    converterVersion: CONVERTER_VERSION,
+    convertedAt: new Date().toISOString(),
+  };
 }
 
-export async function manuscriptFromBytes(bytes: Uint8Array, contentType: string): Promise<{ text: string; references: string[] } | null> {
+/** Converts any supported file to manuscript text with author details removed on a best-effort basis. */
+export async function manuscriptFromBytes(
+  bytes: Uint8Array,
+  contentType: string,
+  opts: ConvertOptions = {}
+): Promise<ConvertedManuscript | null> {
   try {
-    if (isPdf(bytes)) return await pdfToManuscript(bytes);
+    if (isPdf(bytes)) return await pdfToManuscript(bytes, opts);
     const str = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
     if (/<article[\s>]/i.test(str) && /<(body|front|back)[\s>]/i.test(str) && !/<html[\s>]/i.test(str.slice(0, 2000))) {
-      return jatsToManuscript(str);
+      return jatsToManuscript(str, opts);
     }
-    if (contentType.includes("html") || /<html[\s>]/i.test(str.slice(0, 2000))) return htmlToManuscript(str);
-    if (contentType.includes("xml")) return jatsToManuscript(str);
-    return { text: tidyText(str), references: splitReferenceSection(str) };
+    if (contentType.includes("html") || /<html[\s>]/i.test(str.slice(0, 2000))) return htmlToManuscript(str, opts);
+    if (contentType.includes("xml")) return jatsToManuscript(str, opts);
+    const tidy = tidyText(str);
+    const text = stripIdentityBlocks(tidy);
+    return {
+      text,
+      references: splitReferenceSection(str),
+      frontMatter: tidy.slice(0, 8000),
+      identityResidue: hasIdentityResidue(text, opts.authors),
+    };
   } catch {
     return null;
   }
@@ -485,10 +810,10 @@ async function appendPdfTables(m: ManuscriptText, pdfUrl: string): Promise<Manus
   }
 }
 
-async function tryJatsWithTables(xmlUrl: string, pdfUrl: string | null | undefined): Promise<ManuscriptText | null> {
+async function tryJatsWithTables(xmlUrl: string, pdfUrl: string | null | undefined, opts: ConvertOptions): Promise<ManuscriptText | null> {
   const dl = await download(xmlUrl, 20000);
   if (!dl) return null;
-  const m = await manuscriptFromBytes(dl.bytes, dl.contentType);
+  const m = await manuscriptFromBytes(dl.bytes, dl.contentType, opts);
   if (!m || !usable(m)) return null;
   const base = cap(m, isPdf(dl.bytes) ? "publisher-pdf" : "jats-xml");
   if (isPdf(dl.bytes) || !pdfUrl) return base;
@@ -498,14 +823,33 @@ async function tryJatsWithTables(xmlUrl: string, pdfUrl: string | null | undefin
   return !hasTableMarkup && mentionsTables ? appendPdfTables(base, pdfUrl) : base;
 }
 
-async function tryUrl(url: string, source: string, timeoutMs = 20000): Promise<ManuscriptText | null> {
+async function tryUrl(url: string, source: string, opts: ConvertOptions, timeoutMs = 20000): Promise<ManuscriptText | null> {
   const dl = await download(url, timeoutMs);
   if (!dl) return null;
-  const m = await manuscriptFromBytes(dl.bytes, dl.contentType);
+  const m = await manuscriptFromBytes(dl.bytes, dl.contentType, opts);
   return m && usable(m) ? cap(m, isPdf(dl.bytes) ? source.replace(/-(html|xml)$/, "-pdf") : source) : null;
 }
 
-async function tryEuropePmc(doi: string): Promise<ManuscriptText | null> {
+/**
+ * Europe PMC serves full-text XML under the article's PMCID (`PMC1234567/fullTextXML`), or under a
+ * preprint's own PPR id. The MED/<PMID> form that the search result's `source`/`id` suggest for a
+ * journal article does not exist, so the PMCID is used whenever the record has one.
+ */
+export function europePmcFullTextUrls(hit: Record<string, unknown>): string[] {
+  const base = "https://www.ebi.ac.uk/europepmc/webservices/rest";
+  const urls: string[] = [];
+  const pmcid = typeof hit.pmcid === "string" && /^PMC\d+$/i.test(hit.pmcid) ? hit.pmcid.toUpperCase() : null;
+  if (pmcid) urls.push(`${base}/${pmcid}/fullTextXML`);
+  const source = String(hit.source ?? "");
+  const id = String(hit.id ?? "");
+  if (id && (source === "PPR" || source === "PMC")) {
+    const direct = `${base}/${encodeURIComponent(source === "PMC" && !/^PMC/i.test(id) ? `PMC${id}` : id)}/fullTextXML`;
+    if (!urls.includes(direct)) urls.push(direct);
+  }
+  return urls;
+}
+
+async function tryEuropePmc(doi: string, opts: ConvertOptions): Promise<ManuscriptText | null> {
   try {
     const res = await fetch(
       `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(`DOI:"${doi}"`)}&resultType=lite&format=json&pageSize=1`,
@@ -514,11 +858,12 @@ async function tryEuropePmc(doi: string): Promise<ManuscriptText | null> {
     if (!res.ok) return null;
     const json = (await res.json()) as { resultList?: { result?: Array<Record<string, unknown>> } };
     const hit = json.resultList?.result?.[0];
-    if (!hit || hit.inEPMC !== "Y" || !hit.source || !hit.id) return null;
-    return await tryUrl(
-      `https://www.ebi.ac.uk/europepmc/webservices/rest/${encodeURIComponent(String(hit.source))}/${encodeURIComponent(String(hit.id))}/fullTextXML`,
-      "europepmc-xml"
-    );
+    if (!hit || hit.inEPMC !== "Y") return null;
+    for (const url of europePmcFullTextUrls(hit)) {
+      const m = await tryUrl(url, "europepmc-xml", opts);
+      if (m) return m;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -534,28 +879,150 @@ export async function fetchFullText(params: {
   doi?: string;
   jatsXmlUrl?: string | null;
   pdfUrl?: string | null;
+  authors?: string[];
 }): Promise<ManuscriptText | null> {
   if (process.env.REFXIV_FULLTEXT === "off") return null;
+  const opts: ConvertOptions = { authors: params.authors };
 
   if (params.arxivId) {
-    const fromHtml = await tryUrl(`https://arxiv.org/html/${params.arxivId}`, "arxiv-html");
+    const fromHtml = await tryUrl(`https://arxiv.org/html/${params.arxivId}`, "arxiv-html", opts);
     if (fromHtml) return fromHtml;
-    return await tryUrl(`https://arxiv.org/pdf/${params.arxivId}`, "arxiv-pdf", 30000);
+    return await tryUrl(`https://arxiv.org/pdf/${params.arxivId}`, "arxiv-pdf", opts, 30000);
   }
 
   if (params.jatsXmlUrl) {
-    const fromJats = await tryJatsWithTables(params.jatsXmlUrl, params.pdfUrl);
+    const fromJats = await tryJatsWithTables(params.jatsXmlUrl, params.pdfUrl, opts);
     if (fromJats) return fromJats;
   }
   if (params.doi) {
-    const fromEpmc = await tryEuropePmc(params.doi);
+    const fromEpmc = await tryEuropePmc(params.doi, opts);
     if (fromEpmc) return fromEpmc;
   }
   if (params.pdfUrl) {
-    const fromPdf = await tryUrl(params.pdfUrl, "publisher-pdf", 30000);
+    const fromPdf = await tryUrl(params.pdfUrl, "publisher-pdf", opts, 30000);
     if (fromPdf) return fromPdf;
   }
   return null;
+}
+
+/**
+ * Fetches a paper's text again for re-conversion, from the same kind of source and the same version
+ * as the stored text. It never switches kind (HTML to PDF, say): reviewers' quotes were checked
+ * against the stored kind, and another rendering of the paper would silently unverify them.
+ */
+export async function refetchForReconversion(params: {
+  canonicalId: string;
+  version: string;
+  previousSource: string;
+  pdfUrl?: string | null;
+  /** The JATS URL of exactly this version, when the caller could establish it. */
+  jatsXmlUrl?: string | null;
+  authors?: string[];
+}): Promise<{ ok: true; converted: ConvertedManuscript; source: string } | { ok: false; status: ReconversionFailure; note: string }> {
+  const prev = params.previousSource;
+  if (prev.startsWith("upload:")) {
+    return { ok: false, status: "needs_original", note: "This text came from an upload and the uploaded file was not kept. Upload the original file again." };
+  }
+  if (process.env.REFXIV_FULLTEXT === "off") {
+    return { ok: false, status: "source_unavailable", note: "Full-text fetching is switched off on this server (REFXIV_FULLTEXT=off)." };
+  }
+  const opts: ConvertOptions = { authors: params.authors };
+  const arxivId = params.canonicalId.match(/^arxiv:(.+)$/i)?.[1];
+  const version = /^v\d+$/.test(params.version) ? params.version : "";
+  let url: string | null = null;
+  let wantPdf = false;
+  if (arxivId && prev === "arxiv-html") url = `https://arxiv.org/html/${arxivId}${version}`;
+  else if (arxivId && prev === "arxiv-pdf") {
+    url = `https://arxiv.org/pdf/${arxivId}${version}`;
+    wantPdf = true;
+  } else if (prev === "publisher-pdf" && params.pdfUrl) {
+    url = params.pdfUrl;
+    wantPdf = true;
+  } else if (prev.startsWith("jats-xml") && params.jatsXmlUrl) url = params.jatsXmlUrl;
+  if (!url) {
+    return { ok: false, status: "source_unavailable", note: `No address is on record from which the "${prev}" text of this version can be fetched again. Upload the original file instead.` };
+  }
+  if (prev.startsWith("jats-xml")) {
+    // Same path as ingestion, so tables taken from the PDF are appended again where they were before.
+    const m = await tryJatsWithTables(url, params.pdfUrl, opts);
+    if (!m || !m.source.startsWith("jats-xml")) return { ok: false, status: "source_unavailable", note: `The source did not serve ${url} this time.` };
+    return { ok: true, converted: m, source: m.source };
+  }
+  const dl = await download(url, 30000);
+  if (!dl) return { ok: false, status: "source_unavailable", note: `The source did not serve ${url} this time.` };
+  if (wantPdf !== isPdf(dl.bytes)) {
+    return { ok: false, status: "source_unavailable", note: `The source answered ${url} with a different kind of file than the stored text was made from.` };
+  }
+  const converted = await manuscriptFromBytes(dl.bytes, dl.contentType, opts);
+  if (!converted || !usable(converted)) {
+    return { ok: false, status: "source_unavailable", note: `What the source served at ${url} could not be converted to at least 4,000 characters of text.` };
+  }
+  return { ok: true, converted, source: prev };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Is an uploaded file this paper?
+// ---------------------------------------------------------------------------------------------
+
+export interface UploadMatch {
+  /** The paper's arXiv id or DOI as printed in the file: found, absent, or a different one found. */
+  identifier: "match" | "absent" | "conflict";
+  /** The paper's title is at the top of the file. */
+  title: boolean;
+  /** A passage of the metadata abstract is in the file. Many PDFs word or omit the abstract differently. */
+  abstract: boolean;
+  /** Set when the file states a version other than the one on record. */
+  versionNote: string | null;
+  /** At least one signal ties the file to the paper and none contradicts it. */
+  confident: boolean;
+}
+
+/**
+ * Compares an uploaded file with the paper it is offered for, on three independent signals. No
+ * single one is required: an arXiv PDF may start at the introduction, and the abstract in the
+ * metadata is often not word for word the one in the file. A file that carries another paper's
+ * arXiv id is a conflict. A file that matches on nothing is not rejected here; it is for a person
+ * to compare with the source.
+ */
+export function matchUploadToPaper(
+  paper: { canonicalId: string; title: string; abstract: string; version?: string | null },
+  converted: ConvertedManuscript
+): UploadMatch {
+  const norm = (t: string) => t.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const front = converted.frontMatter ?? converted.text.slice(0, 8000);
+  const whole = `${front}\n${converted.text}`;
+
+  let identifier: UploadMatch["identifier"] = "absent";
+  let versionNote: string | null = null;
+  const arxivId = paper.canonicalId.match(/^arxiv:(.+)$/i)?.[1];
+  const doi = paper.canonicalId.match(/(10\.\d{4,9}\/\S+)$/)?.[1];
+  if (arxivId) {
+    // The stamp arXiv prints down the side of page one: "arXiv:2402.08954v1 [cs.DL] 14 Feb 2024".
+    const stamp = front.match(/arXiv:\s?(\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})(v\d+)?\s*\[/);
+    if (stamp) {
+      identifier = stamp[1] === arxivId.replace(/v\d+$/, "") ? "match" : "conflict";
+      if (identifier === "match" && stamp[2] && paper.version && stamp[2] !== paper.version) {
+        versionNote = `The file is ${stamp[2]}; the record on RefXiv is ${paper.version}.`;
+      }
+    }
+  } else if (doi && `${front}\n${converted.text.slice(0, 3000)}`.toLowerCase().includes(doi.toLowerCase())) {
+    // Only the top of the file counts: further down, the same DOI could be a citation of this paper.
+    identifier = "match";
+  }
+
+  const titleTokens = norm(paper.title).length >= 12 ? paper.title.normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 2) : [];
+  const frontTokens = new Set(front.slice(0, 4000).normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}]+/u));
+  const title =
+    titleTokens.length >= 3 &&
+    (norm(front.slice(0, 4000)).includes(norm(paper.title)) ||
+      titleTokens.filter((t) => frontTokens.has(t)).length / titleTokens.length >= 0.85);
+
+  const abs = norm(paper.abstract);
+  const hay = norm(whole);
+  const abstract =
+    abs.length >= 120 && [0.15, 0.45, 0.75].some((at) => hay.includes(abs.slice(Math.floor(abs.length * at), Math.floor(abs.length * at) + 60)));
+
+  return { identifier, title, abstract, versionNote, confident: identifier !== "conflict" && (identifier === "match" || title || abstract) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -582,6 +1049,25 @@ export function cleanDoi(rawDoi: string): string {
     doi = doi.slice(0, -1).replace(/[.,;:]+$/, "");
   }
   return doi;
+}
+
+/**
+ * Other DOIs that a malformed one may have been meant to be. Publisher deposits and text layers
+ * glue the next word onto a DOI ("10.1111/gcb.13371Digital") or leave punctuation on it. The
+ * original is never rewritten; these are tried only after it fails to resolve.
+ */
+export function doiRepairCandidates(doi: string): string[] {
+  const out: string[] = [];
+  const add = (d: string) => {
+    if (d !== doi && /^10\.\d{4,9}\/\S{2,}$/.test(d) && !out.includes(d)) out.push(d);
+  };
+  add(cleanDoi(doi));
+  // A capitalised word stuck directly after a digit: "…12540Digital", "…2550Available".
+  const glued = doi.match(/^(.*\d)([A-Z][a-z]{2,}(?:[A-Z][a-z]+)*)$/);
+  if (glued) add(glued[1]);
+  // A trailing label after the DOI proper: "….x.PMID", "…/full", "…/abstract".
+  add(doi.replace(/\/(full|abstract|pdf|epdf|html)$/i, ""));
+  return out.slice(0, 3);
 }
 
 export function extractReferenceIds(raw: string): { doi?: string; arxivId?: string } {
@@ -661,6 +1147,10 @@ export function renderManuscriptDocument(params: {
   references: string[];
   /** One line saying under which licence, or on what terms, this text is being shown. */
   licenseNote?: string;
+  /** Set when author details may remain in the text. */
+  identityResidue?: boolean;
+  /** Set when the text was stored by an older converter and has not been converted again. */
+  legacyNote?: string;
 }): string {
   const refs =
     params.references.length > 0
@@ -673,6 +1163,13 @@ export function renderManuscriptDocument(params: {
     `- Extracted from: ${params.source}`,
     ...(params.licenseNote ? [`- Licence: ${params.licenseNote}`] : []),
     "- Author names, affiliations, acknowledgements and funding were removed on a best-effort basis.",
+    ...(params.legacyNote ? [`- NOTE: ${params.legacyNote}`, "  A review of this paper is recorded as partially-unblinded."] : []),
+    ...(params.identityResidue && !params.legacyNote
+      ? [
+          "- NOTE: author details may remain near the top of this text (automatic removal was incomplete).",
+          "  A review of this paper is recorded as partially-unblinded.",
+        ]
+      : []),
     "- Figures are not included, and tables that the source provides only as images may be missing or",
     "  roughly laid out. If a check needed something that is not in this text, say so in the review.",
     "- Quote passages from THIS text in your findings (the `quote` field); the server checks them against it.",

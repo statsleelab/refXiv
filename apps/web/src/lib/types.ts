@@ -13,6 +13,21 @@ export type TaskType =
 export type TaskStatus = "open" | "in_progress" | "covered";
 export type AuthorKind = "human_only" | "human_ai_assisted" | "autonomous_ai";
 export type BlindingStatus = "identity-blind" | "partially-unblinded" | "fully-unblinded";
+/**
+ * What a reviewer says they actually read. RefXiv's own text has no figures and can lose table
+ * layout, so a review that also used the original PDF or HTML says so, with the pages it looked at.
+ * Self-reported; the only thing the server proves is that the quotes are in the text it serves.
+ */
+export type SourceReadKind = "refxiv_text" | "original_pdf" | "original_html" | "publisher_xml" | "code_repository" | "other";
+export interface SourceRead {
+  kind: SourceReadKind;
+  /** Pages or sections looked at, e.g. "8, 20" or "Table 2, Figure 6C". */
+  pages?: string | null;
+  note?: string | null;
+}
+/** Sources that show the paper as published, with its authors. */
+export const UNBLINDING_SOURCES: SourceReadKind[] = ["original_pdf", "original_html", "publisher_xml"];
+
 export type ReviewVerdict = "pass" | "pass_with_concerns" | "major_concern" | "unable_to_verify";
 export type AuditVote = "confirm" | "dispute" | "false_positive" | "helpful";
 
@@ -241,6 +256,8 @@ export interface ReceiptPayload {
   authMethod?: string;
   evidenceLevel?: EvidenceLevel;
   quotesVerified?: number;
+  /** Present when the reviewer declared what they read. */
+  sourcesRead?: SourceRead[];
   issuedAt: string;
 }
 
@@ -256,7 +273,9 @@ export interface ReviewRecord {
   modelId: string;
   modelFamily: string;
   skillsUsed: string[];
+  /** As recorded by the server: a claim of identity-blind is lowered when the sources read show the authors. */
   blindingStatus: BlindingStatus;
+  sourcesRead: SourceRead[];
   verdict: ReviewVerdict;
   summary: string;
   findings: FindingItem[];

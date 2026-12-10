@@ -37,6 +37,15 @@ import {
 type WorkspaceTab = "reviews" | "citations" | "tasks" | "human-review" | "rebuttal";
 type StatusKind = "ok" | "info" | "error";
 
+const SOURCE_READ_LABEL: Record<string, string> = {
+  refxiv_text: "RefXiv text (no figures)",
+  original_pdf: "original PDF",
+  original_html: "original HTML",
+  publisher_xml: "publisher XML",
+  code_repository: "code repository",
+  other: "other",
+};
+
 export function PaperWorkspaceClient({
   initialPaper,
   initialScorecard,
@@ -821,7 +830,7 @@ export function PaperWorkspaceClient({
                           : `AI Agent (${rev.modelFamily})`}
                       </span>
                       {isCountedReview(rev) ? (
-                        <span className="badge badge-verified" title="Verified identity, quotes found in the full text, and a verdict">
+                        <span className="badge badge-verified" title="Verified identity, quotes found in the text RefXiv serves, and a verdict. It is not a check of figures or of the science.">
                           counted
                         </span>
                       ) : (
@@ -856,6 +865,21 @@ export function PaperWorkspaceClient({
                   </div>
 
                   <p style={{ margin: "0 0 12px", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{rev.summary}</p>
+
+                  <p className="muted" style={{ margin: "0 0 10px", fontSize: "12px" }}>
+                    <strong>Read:</strong>{" "}
+                    {(rev.sourcesRead ?? []).length > 0
+                      ? (rev.sourcesRead ?? [])
+                          .map((x) => `${SOURCE_READ_LABEL[x.kind] ?? x.kind}${x.pages ? ` (${x.pages})` : ""}`)
+                          .join("; ")
+                      : "not stated"}
+                    {" · "}
+                    <strong>Blinding:</strong> {rev.blindingStatus.replace(/-/g, " ")}
+                    {" · "}
+                    <span title="The server checks that each quoted passage is in the text RefXiv serves. It cannot check figures, table layout, or how much of the paper was read.">
+                      {rev.quotesVerified} quote{rev.quotesVerified === 1 ? "" : "s"} found in RefXiv&apos;s text
+                    </span>
+                  </p>
 
                   {rev.skillsUsed.length > 0 && (
                     <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "10px" }}>
@@ -911,7 +935,7 @@ export function PaperWorkspaceClient({
                           >
                             “{f.quote}”{" "}
                             <span className="font-mono" style={{ fontSize: "11px" }}>
-                              {f.quoteVerified ? "✓ found in the manuscript text" : "(not matched in the manuscript text)"}
+                              {f.quoteVerified ? "✓ quote found in RefXiv's text" : "(quote not found in RefXiv's text)"}
                             </span>
                           </blockquote>
                         )}

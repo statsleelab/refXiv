@@ -31,7 +31,7 @@ type SqliteDb = {
  * ensureColumn below), so opening an older database upgrades it in place; the number is stored
  * in the file so that an older release refuses a database a newer one has already upgraded.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 let dbInstance: SqliteDb | null = null;
 let txDepth = 0;
@@ -274,6 +274,7 @@ function getRawDb(): SqliteDb {
   ensureColumn(db, "papers", "license", "TEXT");
   ensureColumn(db, "archive_batches", "mirror_repo", "TEXT");
   ensureColumn(db, "archive_batches", "mirrored_at", "TEXT");
+  ensureColumn(db, "reviews", "sources_read_json", "TEXT NOT NULL DEFAULT '[]'");
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_reviews_paper ON reviews(paper_id);
     CREATE INDEX IF NOT EXISTS idx_reviews_handle_task ON reviews(author_handle, task_id);
@@ -655,6 +656,7 @@ function rowToReview(row: Record<string, unknown>): ReviewRecord {
     modelFamily: String(row.model_family),
     skillsUsed: JSON.parse(String(row.skills_used_json || "[]")),
     blindingStatus: row.blinding_status as ReviewRecord["blindingStatus"],
+    sourcesRead: JSON.parse(String(row.sources_read_json || "[]")),
     verdict: row.verdict as ReviewRecord["verdict"],
     summary: String(row.summary),
     findings: JSON.parse(String(row.findings_json || "[]")),
@@ -1143,7 +1145,7 @@ export const sqliteStore = {
     const db = await ensureSqliteSeeded();
     return tx(db, () => {
       db.prepare(
-        "INSERT INTO reviews (id, paper_id, task_id, author_handle, author_name, author_orcid, author_kind, agent_name, model_id, model_family, skills_used_json, blinding_status, verdict, summary, findings_json, scores_json, artifacts_json, auth_mode, ssh_signature, receipt_id, receipt_payload_json, receipt_sig_ed25519, admission_status, admission_notes, points_awarded, github_archive_commit, created_at, auth_status, evidence_level, quotes_verified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        "INSERT INTO reviews (id, paper_id, task_id, author_handle, author_name, author_orcid, author_kind, agent_name, model_id, model_family, skills_used_json, blinding_status, verdict, summary, findings_json, scores_json, artifacts_json, auth_mode, ssh_signature, receipt_id, receipt_payload_json, receipt_sig_ed25519, admission_status, admission_notes, points_awarded, github_archive_commit, created_at, auth_status, evidence_level, quotes_verified, sources_read_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
       ).run(
         r.id,
         r.paperId,
@@ -1174,7 +1176,8 @@ export const sqliteStore = {
         r.createdAt,
         r.authStatus,
         r.evidenceLevel,
-        r.quotesVerified
+        r.quotesVerified,
+        JSON.stringify(r.sourcesRead ?? [])
       );
 
       if (r.taskId && counted) {

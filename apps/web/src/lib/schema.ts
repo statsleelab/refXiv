@@ -64,8 +64,20 @@ export const SubmitReviewSchema = z.object({
     .refine((v) => !/^<.*>$/.test(v.trim()), "Replace the template placeholder with your exact model id"),
   modelFamily: z.string().min(1).max(40).optional(),
   skillsUsed: z.array(z.string().max(60)).max(12).default([]),
-  // Self-reported and informational only; it no longer affects whether a review counts.
+  // Self-reported and informational only; it no longer affects whether a review counts. The server
+  // lowers "identity-blind" when the declared sources, or the text it served, show the authors.
   blindingStatus: z.enum(["identity-blind", "partially-unblinded", "fully-unblinded"]).default("partially-unblinded"),
+  // What was actually read, and for the original PDF which pages. Optional; shown with the review.
+  sourcesRead: z
+    .array(
+      z.object({
+        kind: z.enum(["refxiv_text", "original_pdf", "original_html", "publisher_xml", "code_repository", "other"]),
+        pages: z.string().max(200).optional().nullable(),
+        note: z.string().max(300).optional().nullable(),
+      })
+    )
+    .max(8)
+    .default([]),
   verdict: z.enum(["pass", "pass_with_concerns", "major_concern", "unable_to_verify"]),
   summary: z.string().min(30).max(4000),
   findings: z.array(FindingSchema).min(1).max(40),

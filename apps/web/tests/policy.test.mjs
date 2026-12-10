@@ -736,12 +736,25 @@ describe("desk, submission, audits and points (end to end on the data layer)", (
 
     const enc = (t) => new TextEncoder().encode(t);
     const wrong = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc("An unrelated document. " + FILLER.repeat(3)), contentType: "text/plain", uploaderHandle: "rev-one" });
-    assert.equal(wrong.error, "manuscript_mismatch");
+    // Nothing ties this file to the paper. It is not refused (real PDFs often lack the metadata
+    // abstract); it is held, marked as unmatched, for the operator to compare by hand.
+    assert.equal(wrong.pending, true);
+    assert.deepEqual([wrong.match.identifier, wrong.match.title, wrong.match.abstract, wrong.match.confident], ["absent", false, false, false]);
+    assert.equal((await db.getManuscriptUploadForOperator(wrong.uploadId)).match.confident, false);
+    // The operator's own upload takes effect at once, so an unmatched file needs an explicit override.
+    const opWrong = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc("An unrelated document. " + FILLER.repeat(3)), contentType: "text/plain", uploaderHandle: "operator", operator: true });
+    assert.equal(opWrong.error, "manuscript_unconfirmed");
+    // A second unmatched file does not displace the first.
+    const wrong2 = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc("Another unrelated document. " + FILLER.repeat(3)), contentType: "text/plain", uploaderHandle: "rev-two" });
+    assert.equal(wrong2.error, "upload_pending");
 
+    // A file that does match replaces the unmatched one in the queue.
     const withQuotes = `${bare.abstract}\n\nIntroduction\n${Q1}\n\n${Q2}\n\n${FILLER.repeat(3)}`;
     const held = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc(withQuotes), contentType: "text/plain", uploaderHandle: "rev-one" });
     assert.equal(held.ok, true);
     assert.equal(held.pending, true);
+    assert.equal(held.match.abstract, true);
+    assert.match((await db.listManuscriptUploads("rejected")).find((u) => u.id === wrong.uploadId).note, /Superseded/);
     // Held means held: nothing is served and nothing is verified against it.
     assert.equal((await db.getManuscriptDocument(bare.canonicalId)).status, "no_full_text");
     assert.equal((await store.getPaperByIdOrCanonical(bare.id)).parsedPacketKey, null);
@@ -1088,12 +1101,12 @@ describe("licences and who may read the full text", () => {
 describe("storage, keys and the archive", () => {
   test("a write that fails half-way stores nothing", async () => {
     const base = await store.getPaperByIdOrCanonical("arxiv:2612.00001");
-    const paper = { ...base, id: "paper-tx", canonicalId: "arxiv:2612.00777" };
+    const paper = { ...base, id: "paper-tx", canonicalId: "arxiv:2612.09777" };
     const tasks = ingest.decomposeTasksForPaper(paper);
     const cite = { id: "cit-dup", paperId: "paper-tx", refIndex: 1, rawText: "A ref", parsedTitle: null, parsedAuthors: null, parsedYear: null, parsedDoi: null, parsedArxiv: null, status: "unchecked", matchedWorkId: null, matchedUrl: null, evidence: {} };
     // The second citation breaks a NOT NULL rule, after the paper row and one citation were written.
     await assert.rejects(store.insertPaperWithDetails(paper, [cite, { ...cite, id: "cit-bad", rawText: null }], tasks));
-    assert.equal(await store.getPaperByIdOrCanonical("arxiv:2612.00777"), null);
+    assert.equal(await store.getPaperByIdOrCanonical("arxiv:2612.09777"), null);
     assert.equal((await store.getTasksByPaper("paper-tx")).length, 0);
     // The connection is still usable afterwards.
     await store.insertPaperWithDetails(paper, [], tasks);
@@ -1246,6 +1259,399 @@ describe("storage, keys and the archive", () => {
       if (prevEnv === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = prevEnv;
     }
+  });
+});
+
+// -------------------------------------------------------------------------------------------
+// Regressions from the branch QA of 054d545 (real preprints, real PDFs).
+describe("QA regressions: PDF text keeps the body and loses the author block", () => {
+  const prose = (n, seed = "the estimator") =>
+    Array.from({ length: n }, (_, i) => `We then show in step ${i} that ${seed} remains stable under the stated assumptions and`).join("\n");
+
+  test("a title block above the first heading is cut; the introduction on the same page stays", () => {
+    // Layout of PLOS 10.1371/journal.pcbi.1004668: authors, affiliations, e-mail, then the body.
+    const page = [
+      "EDUCATION",
+      "A Quick Introduction to Version Control with",
+      "Git and GitHub",
+      "John D. Blischak1*, Emily R. Davenport2, Greg Wilson3",
+      "1 Committee on Genetics, Genomics, and Systems Biology, University of Chicago, Chicago, Illinois, United",
+      "States of America, 2 Department of Molecular Biology and Genetics, Cornell University, Ithaca, New York",
+      "* jdblischak@gmail.com",
+      "Introduction to Version Control",
+      "Many scientists write code as part of their research. Just as experiments are logged in laboratory",
+      prose(30),
+    ].join("\n");
+    const { text, uncertain } = fulltext.stripPdfFrontMatter(page, ["John D. Blischak", "Emily R. Davenport", "Greg Wilson"]);
+    assert.equal(uncertain, false);
+    assert.match(text, /^Introduction to Version Control\nMany scientists write code/);
+    assert.match(text, /step 29 that the estimator/);
+    for (const leaked of ["Blischak", "Davenport", "University of Chicago", "gmail.com"]) assert.equal(text.includes(leaked), false, `leaked: ${leaked}`);
+
+    // The old behaviour dropped any block near the top that held an e-mail address. A PDF page is
+    // one block, so the whole first page went. Running text is never dropped now.
+    const kept = fulltext.stripIdentityBlocks(`${page}\n\n${prose(60)}`);
+    assert.match(kept, /Many scientists write code as part of their research/);
+    assert.equal(kept.includes("jdblischak@gmail.com"), false);
+  });
+
+  test("no heading at all: the body starts at the first running text, in wide and narrow columns", () => {
+    const wide = ["HTML papers on arXiv: why it is important", "Charles Frankston1, Shamsi Brinn1", "1 arXiv", "cbf@arxiv.org, shamsi@arxiv.org", prose(12)].join("\n");
+    const a = fulltext.stripPdfFrontMatter(wide, ["Charles Frankston", "Shamsi Brinn"]);
+    assert.match(a.text, /^We then show in step 0/);
+    assert.equal(/Frankston|arxiv\.org/.test(a.text), false);
+
+    const narrowBody = Array.from({ length: 80 }, (_, i) => `had significant impact in case ${i}, not only on`).join("\n");
+    const narrow = ["Editorial", "Ten Simple Rules for Open Development", "Andreas Prlic 1*, James B. Procter2", "1 San Diego Supercomputer Center, University of California San Diego, La Jolla", narrowBody, "* E-mail: andreas.prlic@gmail.com"].join("\n");
+    const b = fulltext.stripPdfFrontMatter(narrow, ["Andreas Prlic", "James B. Procter"]);
+    assert.match(b.text, /^had significant impact in case 0/);
+    assert.match(b.text, /in case 79, not only on$/);
+    assert.equal(/Procter|gmail/.test(b.text), false);
+    // A sentence that merely begins with the word "background" is not a heading.
+    const mid = fulltext.stripPdfFrontMatter(`${prose(5)}\nbackground noise was removed from every sample before the analysis that\n${prose(5)}`, []);
+    assert.match(mid.text, /^We then show in step 0/);
+  });
+
+  test("a cover page is dropped whole; an implausibly long 'title block' is not cut", () => {
+    const cover = ["Enabling preprint discovery with Europe PMC", "Mariia Levchenko1*, Michael Parkin1", "1European Molecular Biology Laboratory, Hinxton, United Kingdom", "* Corresponding author", "E-mail: levchmar@ebi.ac.uk (ML)"].join("\n");
+    assert.deepEqual(fulltext.stripPdfFrontMatter(cover, ["Levchenko, M.", "Parkin, M."]), { text: "", uncertain: false });
+
+    const tableLines = Array.from({ length: 260 }, (_, i) => `Model ${i} 0.${i} 12.5 Yes 4096`).join("\n");
+    const odd = fulltext.stripPdfFrontMatter(`${tableLines}\nAbstract\n${prose(6)}`, []);
+    assert.equal(odd.uncertain, true);
+    assert.match(odd.text, /^Model 0 0\.0/);
+  });
+
+  test("closing acknowledgement and funding sections go; a body subsection with the same name stays", () => {
+    const body = prose(200);
+    const text = [
+      "[page 1]", prose(20),
+      "Funding information", "Funding information for preprints is retrieved via the Crossref API where available.",
+      body,
+      "[page 9]", "Funding", "This work was supported by grant R01-123456 to JME.",
+      "Acknowledgements", "We thank Hilmar Lapp for comments.",
+      "References", "1. Smith J. A paper. 2020.",
+    ].join("\n");
+    const out = fulltext.stripPdfIdentitySections(text);
+    assert.equal(out.uncertain, false);
+    assert.match(out.text, /retrieved via the Crossref API/);
+    assert.equal(/R01-123456|Hilmar Lapp/.test(out.text), false);
+    assert.match(out.text, /\[page 9\]\nReferences\n1\. Smith J/);
+
+    // No recognisable end: the section is left alone and the text is marked as possibly unblinded.
+    const open = fulltext.stripPdfIdentitySections(`${body}\nAcknowledgements\n${prose(60)}\nmore text without any heading at all`);
+    assert.equal(open.uncertain, true);
+    assert.match(open.text, /Acknowledgements/);
+  });
+
+  test("contact details are redacted without damaging DOIs; residue is reported", () => {
+    const refs = fulltext.stripIdentityBlocks(`${"x".repeat(13000)}\n\nSmith J. Trends. 2023;45: e20210324. doi: 10.47626/2237-6089-2021-0324. ORCID 0000-0002-1825-0097`);
+    assert.match(refs, /10\.47626\/2237-6089-2021-0324/);
+    assert.match(refs, /ORCID \[REDACTED_ORCID\]/);
+    assert.deepEqual(fulltext.authorFamilyNames(["Levchenko, M.", "Ada Lovelace", "Wu, X"]), ["Levchenko", "Lovelace"]);
+    // An address block that survived conversion is residue; a citation inside a sentence is not.
+    assert.equal(fulltext.hasIdentityResidue("1 Introduction\nFilippos Vokos\nDept. of Mathematics\nMiroslav Krstic\nUC San Diego", ["Filippos Vokos", "Miroslav Krstic"]), true);
+    assert.equal(fulltext.hasIdentityResidue("ConvNets have recently enjoyed a great success in recognition (Simonyan & Zisserman, 2014) which has become possible", ["Karen Simonyan", "Andrew Zisserman"]), false);
+    const doc = fulltext.renderManuscriptDocument({ canonicalId: "x", title: "T", source: "publisher-pdf", text: "body", references: [], identityResidue: true });
+    assert.match(doc, /author details may remain/);
+  });
+});
+
+describe("QA regressions: uploads, Europe PMC, damaged DOIs", () => {
+  const paper = {
+    canonicalId: "arxiv:2402.08954",
+    version: "v1",
+    title: "HTML papers on arXiv -- why it is important, and how we made it happen",
+    abstract: "We describe a new initiative to offer papers in HTML format. " + "This sentence of the metadata abstract is not in the PDF at all. ".repeat(6),
+  };
+  const body = "1 Introduction\n" + FILLER.repeat(3);
+
+  test("an arXiv PDF without the metadata abstract is recognised by its identifier and title", () => {
+    const front = "HTML papers on arXiv: why it’s important, and how we\nmade it happen\nCharles Frankston1\narXiv:2402.08954v1 [cs.DL] 14 Feb 2024";
+    const m = fulltext.matchUploadToPaper(paper, { text: body, references: [], frontMatter: front });
+    assert.deepEqual(m, { identifier: "match", title: true, abstract: false, versionNote: null, confident: true });
+    // A later version of the same paper is accepted and the difference is reported.
+    const v3 = fulltext.matchUploadToPaper(paper, { text: body, references: [], frontMatter: front.replace("v1 [", "v3 [") });
+    assert.equal(v3.confident, true);
+    assert.match(v3.versionNote, /file is v3; the record on RefXiv is v1/);
+    // Another paper's stamp is a conflict even if words of the title happen to appear.
+    const other = fulltext.matchUploadToPaper(paper, { text: body, references: [], frontMatter: front.replace("2402.08954", "1706.03762") });
+    assert.equal(other.identifier, "conflict");
+    assert.equal(other.confident, false);
+    // A DOI counts only at the top of the file: in a reference list it is someone citing the paper.
+    const doiPaper = { canonicalId: "doi:10.1371/journal.pcbi.1004668", title: "A Quick Introduction to Version Control with Git and GitHub", abstract: "" };
+    assert.equal(fulltext.matchUploadToPaper(doiPaper, { text: body, references: [], frontMatter: "Some other title\nhttps://doi.org/10.1371/journal.pcbi.1004668" }).identifier, "match");
+    assert.equal(fulltext.matchUploadToPaper(doiPaper, { text: `${body}\n${"y".repeat(5000)}\n[7] Blischak. doi:10.1371/journal.pcbi.1004668`, references: [], frontMatter: "Some other title" }).confident, false);
+  });
+
+  test("Europe PMC full text is requested by PMCID, never by MED/PMID", () => {
+    const urls = fulltext.europePmcFullTextUrls({ source: "MED", id: "26785377", pmcid: "PMC4718703", inEPMC: "Y" });
+    assert.deepEqual(urls, ["https://www.ebi.ac.uk/europepmc/webservices/rest/PMC4718703/fullTextXML"]);
+    assert.deepEqual(fulltext.europePmcFullTextUrls({ source: "MED", id: "26785377" }), []);
+    assert.deepEqual(fulltext.europePmcFullTextUrls({ source: "PPR", id: "PPR840915" }), ["https://www.ebi.ac.uk/europepmc/webservices/rest/PPR840915/fullTextXML"]);
+  });
+
+  test("a deposited DOI with a word glued to it is repaired, not called a phantom, and a re-audit agrees", async () => {
+    assert.deepEqual(fulltext.doiRepairCandidates("10.1111/gcb.13371Digital"), ["10.1111/gcb.13371"]);
+    assert.deepEqual(fulltext.doiRepairCandidates("10.1002/ecs2.2550"), []);
+    globalThis.fetch = async (url) => {
+      const u = decodeURIComponent(String(url));
+      if (u.includes("api.openalex.org")) {
+        const known = [
+          { id: "https://openalex.org/W10", doi: "https://doi.org/10.1111/gcb.13371", title: "Artificial light at night as a driver of evolution across urban-rural landscapes", is_retracted: false },
+          { id: "https://openalex.org/W11", doi: "https://doi.org/10.1002/ecs2.2550", title: "An unrelated paper about river sediment transport in mountain catchments", is_retracted: false },
+        ];
+        return jsonResponse({ results: known.filter((w) => u.toLowerCase().includes(w.doi.slice(16).toLowerCase() + "|") || u.toLowerCase().includes(w.doi.slice(16).toLowerCase() + "&")) });
+      }
+      if (u.includes("doi.org/api/handles/")) return jsonResponse({ responseCode: 100 }, 404);
+      throw new Error(`unexpected ${u}`);
+    };
+    const refs = [
+      { rawText: "Hopkins GR, et al. Artificial light at night as a driver of evolution across urban-rural landscapes. 2018.", doi: "10.1111/gcb.13371Digital", doiReliable: true },
+      { rawText: "Knop E, et al. Artificial light at night as a new threat to pollination. Nature 2017.", doi: "10.1002/ecs2.2550Digital", doiReliable: true },
+      { rawText: "Nobody N. A reference whose deposited DOI simply does not exist anywhere. 2019.", doi: "10.9999/never.registered.1", doiReliable: true },
+    ];
+    const first = await ingest.verifyPaperCitations("p", refs);
+    assert.deepEqual(first.citations.map((c) => c.status), ["verified", "unchecked", "phantom_suspect"]);
+    // The identifier is stored as the source gave it; the repair is evidence beside it.
+    assert.equal(first.citations[0].parsedDoi, "10.1111/gcb.13371Digital");
+    assert.equal(first.citations[0].evidence.repairedDoi, "10.1111/gcb.13371");
+    assert.equal(first.citations[0].matchedUrl, "https://doi.org/10.1111/gcb.13371");
+    assert.equal(first.citations[1].evidence.needsConfirmation, true);
+    assert.match(first.citations[1].evidence.note, /check by hand/);
+    assert.equal(first.health.phantom_suspect, 1);
+
+    // Re-audit from what was stored: same inputs, same verdicts (it used to forget the DOI was deposited).
+    const id = "paper-qa-reaudit";
+    await store.insertPaperWithDetails(
+      { id, canonicalId: "doi:10.64898/qa.reaudit", sourceType: "doi", version: "v1", title: "Re-audit fixture", abstract: ABSTRACT, authors: [], domains: ["Ecology"],
+        sourceUrl: "https://doi.org/10.64898/qa.reaudit", pdfUrl: null, codeUrl: null, blindPacketKey: null, parsedPacketKey: null, fullTextSource: null, fullTextChars: 0,
+        injectionFlags: [], citationHealth: first.health, status: "queued", priorityScore: 70, publishedAt: "2026-07-10", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
+      first.citations.map((c) => ({ ...c, paperId: id })),
+      []
+    );
+    const again = await db.rerunCitationAuditForPaper(id);
+    assert.deepEqual(again.citations.map((c) => c.status), first.citations.map((c) => c.status));
+    assert.deepEqual(again.citations.map((c) => c.evidence.doiSource), ["deposited", "deposited", "deposited"]);
+  });
+});
+
+describe("QA regressions: what a review read, and its blinding", () => {
+  const Q1 = "The E-Burden statistic shows a mildly liberal tendency for Gaussian outcomes with a window size of 100.";
+  const Q2 = "Rare variants matter. The statistic is $T = \\sum_i w_i G_i$ as usual.";
+  const mkPaper = (id, canonicalId, key) => ({
+    id, canonicalId, sourceType: "arxiv", version: "v1", title: "A Test of Burden Statistics", abstract: ABSTRACT, authors: ["Ada Lovelace"],
+    domains: ["Statistics & Methodology"], sourceUrl: `https://arxiv.org/abs/${canonicalId.slice(6)}`, pdfUrl: null, codeUrl: null, blindPacketKey: null,
+    parsedPacketKey: key, fullTextSource: "arxiv-pdf", fullTextChars: 5000, injectionFlags: [],
+    citationHealth: { total: 0, verified: 0, mismatch: 0, retracted: 0, phantom_suspect: 0, unchecked: 0 },
+    status: "queued", priorityScore: 70, publishedAt: "2026-12-01", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  });
+  const payload = (paperId, over = {}) =>
+    schema.SubmitReviewSchema.parse({
+      paperId,
+      agentName: "test-agent",
+      modelId: "claude-test-1",
+      verdict: "pass_with_concerns",
+      summary: "Read the full text; checked Table 2 against the abstract's error-control claim.",
+      findings: [Q1, Q2].map((quote, i) => ({
+        severity: "minor", category: "Statistics", anchor: `Section ${i + 1}`, quote,
+        claim: "The paper says the test maintains valid Type I error control.",
+        evidence: "Table 2 reports 0.085 at nominal 0.05 for E-Burden, which is above nominal.",
+      })),
+      ...over,
+    });
+
+  test("declared sources are stored and signed; reading the original PDF is not identity-blind", async () => {
+    const text = fulltext.htmlToManuscript(ARXIV_HTML);
+    await storage.putBlob("manuscript/qa-read.json", JSON.stringify({ text: text.text, references: [], source: "arxiv-html", converterVersion: fulltext.CONVERTER_VERSION }));
+    await storage.putBlob("manuscript/qa-residue.json", JSON.stringify({ text: text.text, references: [], source: "publisher-pdf", identityResidue: true, converterVersion: fulltext.CONVERTER_VERSION }));
+    await store.insertPaperWithDetails(mkPaper("paper-qa-read", "arxiv:2612.08877", "manuscript/qa-read.json"), [], []);
+    await store.insertPaperWithDetails(mkPaper("paper-qa-residue", "arxiv:2612.08878", "manuscript/qa-residue.json"), [], []);
+    const token = await auth.issueApiToken("qa-reader", "invite");
+    const ctx = async () => ({ auth: await auth.authenticateRequest(bearer(token)) });
+
+    const read = await db.submitStructuredReview(
+      payload("arxiv:2612.08877", { blindingStatus: "identity-blind", sourcesRead: [{ kind: "original_pdf", pages: " 8, 20 " }] }),
+      await ctx()
+    );
+    assert.equal(read.status, 201);
+    // The quotes prove RefXiv's text was used, so it is listed even though the reviewer left it out.
+    assert.deepEqual(read.review.sourcesRead, [
+      { kind: "refxiv_text", pages: null, note: null },
+      { kind: "original_pdf", pages: "8, 20", note: null },
+    ]);
+    assert.equal(read.review.blindingStatus, "partially-unblinded");
+    assert.equal(read.receipt.payload.blindingStatus, "partially-unblinded");
+    assert.deepEqual(read.receipt.payload.sourcesRead, read.review.sourcesRead);
+    assert.match(read.review.admissionNotes, /read the original pdf, which shows the authors/);
+    assert.equal(read.notes.some((n) => /does not show that figures, table layout/.test(n)), true);
+    assert.equal(cryptoMod.verifyReceiptAgainstServerKeys(read.receipt.payload, read.receipt.signatureEd25519).valid, true);
+    assert.equal(read.counted, true);
+    const stored = (await store.getReviewsByPaper("paper-qa-read")).find((r) => r.id === read.review.id);
+    assert.deepEqual(stored.sourcesRead, read.review.sourcesRead);
+    assert.equal(stored.blindingStatus, "partially-unblinded");
+
+    // Author details left in the served text: an identity-blind claim cannot stand there either.
+    const residue = await db.submitStructuredReview(payload("arxiv:2612.08878", { blindingStatus: "identity-blind" }), await ctx());
+    assert.equal(residue.review.blindingStatus, "partially-unblinded");
+    assert.match(residue.review.admissionNotes, /author details may remain/);
+    assert.match((await db.getManuscriptDocument("arxiv:2612.08878")).body, /author details may remain/);
+    assert.equal((await db.getManuscriptDocument("arxiv:2612.08877")).body.includes("author details may remain"), false);
+
+    // Unknown kinds are refused rather than stored as free text.
+    assert.equal(schema.SubmitReviewSchema.safeParse({ ...payload("arxiv:2612.08877"), sourcesRead: [{ kind: "screenshot" }] }).success, false);
+    // Nothing declared and nothing lowered: the reviewer's own statement is kept.
+    assert.equal(schema.SubmitReviewSchema.parse({ ...payload("arxiv:2612.08877") }).sourcesRead.length, 0);
+  });
+});
+
+describe("QA regressions: text stored by the older converter", () => {
+  const legacyPaper = (id, canonicalId, key, source, over = {}) => ({
+    id, canonicalId, sourceType: "doi", version: "v1", title: "A Quick Study of Stored Manuscript Conversion", abstract: ABSTRACT, authors: ["Ada Lovelace", "Charles Babbage"],
+    domains: ["Statistics & Methodology"], sourceUrl: `https://doi.org/${canonicalId.slice(4)}`, pdfUrl: null, codeUrl: null, blindPacketKey: null,
+    parsedPacketKey: key, fullTextSource: source, fullTextChars: 5000, license: "cc-by-4.0", injectionFlags: [],
+    citationHealth: { total: 0, verified: 0, mismatch: 0, retracted: 0, phantom_suspect: 0, unchecked: 0 },
+    status: "queued", priorityScore: 70, publishedAt: "2026-12-01", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...over,
+  });
+  const OLD_TEXT = `[page 1]\nA Quick Study of Stored Manuscript Conversion\nAda Lovelace1, Charles Babbage1\n* E-mail: ada@example.org\n${ABSTRACT}\n${FILLER}\n\n[page 2]\n${FILLER.repeat(2)}`;
+  const NEW_FILE = `A Quick Study of Stored Manuscript Conversion\n\nAda Lovelace, Analytical Engine Institute, ada@example.org\n\n${ABSTRACT}\n\nIntroduction\n${FILLER.repeat(3)}`;
+  const enc = (t) => new TextEncoder().encode(t);
+
+  test("legacy text is served with a warning and masked contacts, and is never called reconverted without its original", async () => {
+    await storage.putBlob("manuscript/qa-legacy-upload.json", JSON.stringify({ text: OLD_TEXT, references: ["Smith J. A paper. 2020."], source: "upload:someone" }));
+    const paper = legacyPaper("paper-qa-legacy-upload", "doi:10.5555/qa.legacy.upload", "manuscript/qa-legacy-upload.json", "upload:someone");
+    await store.insertPaperWithDetails(paper, [], []);
+
+    const doc = await db.getManuscriptDocument(paper.canonicalId);
+    assert.match(doc.body, /made by an older converter and has not been converted again/);
+    assert.equal(doc.body.includes("ada@example.org"), false);
+    assert.match(doc.body, /\[REDACTED_EMAIL\]/);
+    // The stored text itself is untouched: quotes were checked against it.
+    assert.equal((await db.getManuscript(paper)).text, OLD_TEXT);
+
+    const listed = (await db.listManuscriptConversions()).papers.find((p) => p.canonicalId === paper.canonicalId);
+    assert.deepEqual([listed.state, listed.converterVersion, listed.identityResidue], ["legacy", 1, true]);
+
+    // No original file was kept for old uploads: a dry run changes nothing, a real run records why.
+    const dry = await db.reconvertManuscript(paper.canonicalId, { dryRun: true });
+    assert.equal(dry.outcome, "needs_original");
+    assert.equal((await db.getManuscript(paper)).reconversion, undefined);
+    const real = await db.reconvertManuscript(paper.canonicalId);
+    assert.equal(real.outcome, "needs_original");
+    const after = await db.getManuscript(paper);
+    assert.equal(after.text, OLD_TEXT);
+    assert.equal(after.converterVersion, undefined);
+    assert.equal(after.reconversion.status, "needs_original");
+    assert.match((await db.getManuscriptDocument(paper.canonicalId)).body, /Last attempt .*Upload the original file again/);
+    assert.equal((await db.listManuscriptConversions()).papers.find((p) => p.canonicalId === paper.canonicalId).state, "needs_original");
+    // The batch run does not keep asking for what only an upload can supply.
+    const batch = await db.reconvertAllManuscripts({ dryRun: true });
+    assert.equal(batch.results.some((r) => r.canonicalId === paper.canonicalId), false);
+
+    // The operator uploads the original: current text, original kept, licence and access unchanged.
+    const up = await db.saveUploadedManuscript({ paperId: paper.id, bytes: enc(NEW_FILE), contentType: "text/plain", uploaderHandle: "operator", operator: true });
+    assert.equal(up.pending, false);
+    const now = await db.getManuscript(up.paper);
+    assert.equal(now.converterVersion, fulltext.CONVERTER_VERSION);
+    assert.equal(now.reconversion, undefined);
+    assert.equal(up.paper.license, "cc-by-4.0");
+    const fresh = await db.getManuscriptDocument(paper.canonicalId);
+    assert.equal(/older converter|Lovelace, Analytical|ada@example/.test(fresh.body), false);
+    assert.equal((await db.reconvertManuscript(paper.canonicalId)).outcome, "already_current");
+  });
+
+  test("re-conversion refetches the same kind and version, keeps the old text on any doubt, and is safe to repeat", async () => {
+    const html = (title, extra = "") =>
+      `<html><body><article class="ltx_document"><h1 class="ltx_title">${title}</h1><div class="ltx_authors">Ada Lovelace ada@example.org</div>` +
+      `<div class="ltx_abstract"><p>${ABSTRACT}</p></div><section><h2>1 Introduction</h2><p>${Q_KEEP}</p><p>${FILLER.repeat(3)}</p>${extra}</section></article></body></html>`;
+    const Q_KEEP = "The estimator keeps its nominal level in every configuration that the simulation study covers here.";
+    const Q_GONE = "This sentence exists only in the text made by the older converter and nowhere in the source.";
+    const OLD = `# A Test of Burden Statistics\n\nAda Lovelace ada@example.org\n\n${ABSTRACT}\n\n## 1 Introduction\n\n${Q_KEEP}\n\n${Q_GONE}\n\n${FILLER.repeat(3)}`;
+    await storage.putBlob("manuscript/qa-legacy-arxiv.json", JSON.stringify({ text: OLD, references: [], source: "arxiv-html" }));
+    const paper = legacyPaper("paper-qa-legacy-arxiv", "arxiv:2612.08901", "manuscript/qa-legacy-arxiv.json", "arxiv-html", {
+      sourceType: "arxiv", version: "v2", title: "A Test of Burden Statistics", license: "arxiv-nonexclusive", pdfUrl: "https://arxiv.org/pdf/2612.08901",
+    });
+    await store.insertPaperWithDetails(paper, [], []);
+    const token = await auth.issueApiToken("qa-legacy-reviewer", "invite");
+    const submitted = await db.submitStructuredReview(
+      schema.SubmitReviewSchema.parse({
+        paperId: paper.canonicalId, agentName: "test-agent", modelId: "claude-test-1", verdict: "pass", blindingStatus: "identity-blind",
+        summary: "Read the stored text and checked the level claim against the simulation section.",
+        findings: [Q_KEEP, Q_GONE].map((quote, i) => ({ severity: "verified_positive", category: "Statistics", anchor: `Section ${i + 1}`, quote, claim: "The paper says the level is kept.", evidence: "The simulation section reports nominal level in each configuration." })),
+      }),
+      { auth: await auth.authenticateRequest(bearer(token)) }
+    );
+    assert.equal(submitted.counted, true);
+    // Legacy text may still name the authors, so the claim of identity-blind is lowered.
+    assert.equal(submitted.review.blindingStatus, "partially-unblinded");
+    const receiptBefore = JSON.stringify([submitted.review.receiptPayload, submitted.review.receiptSigEd25519]);
+
+    const calls = [];
+    let serve = () => new Response("blocked", { status: 403 });
+    globalThis.fetch = async (url) => {
+      calls.push(String(url));
+      return serve(String(url));
+    };
+
+    // 1. The source refuses: old text kept, reason recorded, nothing claimed.
+    const blocked = await db.reconvertManuscript(paper.canonicalId);
+    assert.equal(blocked.outcome, "source_unavailable");
+    // Exactly the stored version and the stored kind were asked for; no fall-back to the PDF.
+    assert.deepEqual(calls, ["https://arxiv.org/html/2612.08901v2"]);
+    assert.equal((await db.getManuscript(paper)).text, OLD);
+    assert.equal((await db.getManuscript(paper)).reconversion.status, "source_unavailable");
+
+    // 2. The source serves another paper: mismatch, old text kept.
+    serve = () => new Response(html("Migration patterns of arctic terns").replace(ABSTRACT, "Terns migrate between hemispheres every year and we track them with light loggers."), { status: 200, headers: { "content-type": "text/html" } });
+    assert.equal((await db.reconvertManuscript(paper.canonicalId)).outcome, "mismatch");
+    assert.equal((await db.getManuscript(paper)).text, OLD);
+
+    // 3. The source serves the paper. Dry run reports the effect on reviews and changes nothing.
+    serve = () => new Response(html("A Test of Burden Statistics"), { status: 200, headers: { "content-type": "text/html" } });
+    const dry = await db.reconvertManuscript(paper.canonicalId, { dryRun: true });
+    assert.equal(dry.outcome, "would_reconvert");
+    assert.deepEqual(dry.reviews, { checked: 1, noLongerVerified: [submitted.review.id], nowVerified: [] });
+    assert.equal((await db.getManuscript(paper)).text, OLD);
+    assert.equal((await store.getReviewsByPaper(paper.id))[0].evidenceLevel, "full_text_verified");
+
+    // 4. Applied through the batch path. The review is re-checked under the usual rule; its record,
+    //    receipt and signature are what they were.
+    const batch = await db.reconvertAllManuscripts({});
+    const mine = batch.results.find((r) => r.canonicalId === paper.canonicalId);
+    assert.equal(mine.outcome, "reconverted");
+    const ms = await db.getManuscript(await store.getPaperByIdOrCanonical(paper.id));
+    assert.equal(ms.converterVersion, fulltext.CONVERTER_VERSION);
+    assert.equal(ms.source, "arxiv-html");
+    assert.equal(ms.reconversion, undefined);
+    assert.equal(/Lovelace|ada@example/.test(ms.text), false);
+    const after = await store.getPaperByIdOrCanonical(paper.id);
+    assert.deepEqual([after.license, after.fullTextSource, after.version], ["arxiv-nonexclusive", "arxiv-html", "v2"]);
+    const review = (await store.getReviewsByPaper(paper.id))[0];
+    assert.equal(review.evidenceLevel, "abstract_only");
+    assert.deepEqual(review.findings.map((f) => f.quoteVerified), [true, false]);
+    assert.match(review.admissionNotes, /Re-checked/);
+    assert.equal(JSON.stringify([review.receiptPayload, review.receiptSigEd25519]), receiptBefore);
+    assert.equal(cryptoMod.verifyReceiptAgainstServerKeys(review.receiptPayload, review.receiptSigEd25519).valid, true);
+    assert.equal((await db.getManuscriptDocument(paper.canonicalId)).body.includes("older converter"), false);
+
+    // 5. Running it again does nothing.
+    const n = calls.length;
+    assert.equal((await db.reconvertManuscript(paper.canonicalId)).outcome, "already_current");
+    assert.equal((await db.reconvertAllManuscripts({})).results.some((r) => r.canonicalId === paper.canonicalId), false);
+    assert.equal(calls.length, n);
+  });
+
+  test("a much shorter new conversion is held for a person unless forced", async () => {
+    const OLD = `# A Quick Study of Stored Manuscript Conversion\n\n${ABSTRACT}\n\n${FILLER.repeat(12)}`;
+    await storage.putBlob("manuscript/qa-legacy-short.json", JSON.stringify({ text: OLD, references: [], source: "publisher-pdf" }));
+    const paper = legacyPaper("paper-qa-legacy-short", "doi:10.5555/qa.legacy.short", "manuscript/qa-legacy-short.json", "publisher-pdf", { pdfUrl: "https://example.org/short.pdf" });
+    await store.insertPaperWithDetails(paper, [], []);
+    // A PDF is expected; an HTML landing page at the same address is not the source.
+    globalThis.fetch = async () => new Response("<html><body>Sign in to continue</body></html>", { status: 200, headers: { "content-type": "text/html" } });
+    const landing = await db.reconvertManuscript(paper.canonicalId);
+    assert.equal(landing.outcome, "source_unavailable");
+    assert.match(landing.note, /different kind of file/);
+    assert.equal((await db.getManuscript(paper)).text, OLD);
   });
 });
 

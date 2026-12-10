@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { extractReferenceIds, fetchFullText, type ManuscriptText } from "./fulltext";
+import { doiRepairCandidates, extractReferenceIds, fetchFullText, type ManuscriptText } from "./fulltext";
 import { normalizeLicense } from "./license";
 import type {
   CitationHealth,
@@ -380,6 +380,19 @@ async function fetchFromBiorxivApi(doi: string, preferred: "biorxiv" | "medrxiv"
   return null;
 }
 
+/** The JATS XML address bioRxiv/medRxiv give for exactly one version of a preprint, or null. */
+export async function biorxivJatsUrlForVersion(doi: string, server: "biorxiv" | "medrxiv", version: string): Promise<string | null> {
+  try {
+    const res = await fetch(`https://api.biorxiv.org/details/${server}/${doi}/na/json`, { headers: UA, signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { collection?: Array<Record<string, string>> };
+    const hit = (json.collection ?? []).find((v) => `v${v.version || "1"}` === version);
+    return hit?.jatsxml ? String(hit.jatsxml) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchFromCrossref(doi: string): Promise<LiveFetchedWork | null> {
   try {
     const res = await fetch(`https://api.crossref.org/works/${encodeURIComponent(doi)}`, {
@@ -479,6 +492,11 @@ async function fetchOpenAlexByDoi(doi: string): Promise<{ abstract?: string; dom
 //   metadata_mismatch  the reference's deposited DOI resolves to a work whose title shares almost
 //                    nothing with the reference text (the DOI or the reference is wrong)
 //   unchecked        nothing could be resolved (or the lookup failed); left for reviewers
+// A DOI is always kept exactly as the source gave it. When it does not resolve but a repaired form
+// of it does (a word glued to its end, say), the reference is verified only if the repaired DOI's
+// title is the cited title; otherwise it is left unchecked with a note, never called a phantom.
+// Whether a DOI was deposited by the publisher or read out of text is stored with the result, so a
+// later re-audit applies the same rules as the first one.
 // A reference without an identifier is looked up by its text, and counts as verified only when the
 // record found carries the same title (and year, when both give one). A fuzzy top hit is not
 // evidence that a reference exists, and a miss is never evidence that it is fabricated.
@@ -668,6 +686,22 @@ export async function verifyPaperCitations(
     existence.set(d, await doiExists(d));
   });
 
+  // Unregistered DOIs: the string may be damaged rather than invented. Try its repaired forms.
+  const repairsFor = new Map<string, string[]>();
+  for (const d of dois) {
+    if (oaByDoi.has(d) || existence.get(d) !== false) continue;
+    // Repairs look at capitalisation ("…13371Digital"), so they start from the DOI as it was written.
+    const written = capped.find((r) => r.doi?.toLowerCase() === d)?.doi ?? d;
+    const candidates = doiRepairCandidates(written).map((c) => c.toLowerCase());
+    if (candidates.length) repairsFor.set(d, candidates);
+  }
+  const repairDois = Array.from(new Set(Array.from(repairsFor.values()).flat())).slice(0, 60);
+  const oaRepaired = repairDois.length ? await openAlexWorksByDoi(repairDois) : new Map<string, Record<string, unknown>>();
+  const repairExists = new Map<string, boolean | null>();
+  await mapLimit(repairDois.filter((d) => !oaRepaired.has(d)), 6, async (d) => {
+    repairExists.set(d, await doiExists(d));
+  });
+
   // References with no identifier: look a bounded number of them up by their text.
   const byText = new Map<number, { doi: string; title: string; year: number | null }>();
   if (process.env.REFXIV_CITATION_TITLE_SEARCH !== "off") {
@@ -705,10 +739,36 @@ export async function verifyPaperCitations(
         }
       } else {
         const exists = existence.get(doi);
+        const repairs = repairsFor.get(doi) ?? [];
+        const repairedWithTitle = repairs.find((c) => oaRepaired.has(c));
+        const repairedBare = repairs.find((c) => repairExists.get(c) === true);
         if (exists === true) {
           status = "verified";
           matchedUrl = `https://doi.org/${ref.doi}`;
           evidence.source = "doi.org handle registry";
+        } else if (repairedWithTitle) {
+          const w = oaRepaired.get(repairedWithTitle)!;
+          const title = typeof w.title === "string" ? w.title : "";
+          const sameWork = title.length > 0 && titleOverlap(title, ref.title && ref.title.length > 10 ? `${ref.title} ${ref.rawText}` : ref.rawText) >= 0.6;
+          evidence.repairedDoi = repairedWithTitle;
+          evidence.matchedTitle = title || null;
+          matchedUrl = `https://doi.org/${repairedWithTitle}`;
+          if (sameWork) {
+            const retracted = Boolean(w.is_retracted);
+            status = retracted ? "retracted" : "verified";
+            matchedWorkId = String(w.id ?? "");
+            evidence.source = "OpenAlex DOI match (repaired DOI)";
+            evidence.is_retracted = retracted;
+            evidence.note = `The DOI as given ("${ref.doi}") is not registered, but "${repairedWithTitle}" is, and it is registered to the cited title. The DOI in the source has extra characters on it.`;
+          } else {
+            evidence.needsConfirmation = true;
+            evidence.note = `The DOI as given ("${ref.doi}") is not registered. "${repairedWithTitle}" is, but its title could not be matched to this reference automatically; check by hand.`;
+          }
+        } else if (repairedBare) {
+          evidence.repairedDoi = repairedBare;
+          evidence.needsConfirmation = true;
+          matchedUrl = `https://doi.org/${repairedBare}`;
+          evidence.note = `The DOI as given ("${ref.doi}") is not registered, but "${repairedBare}" is. The DOI in the source probably has extra characters on it; check by hand.`;
         } else if (exists === false && ref.doiReliable) {
           status = "phantom_suspect";
           evidence.source = "doi.org handle registry";
@@ -741,6 +801,9 @@ export async function verifyPaperCitations(
       evidence.note =
         "No DOI or arXiv id in this reference, and no registered work with the same title was found automatically. That does not mean it is fabricated (books, reports and preprints are often not registered); check by hand.";
     }
+
+    // Kept with the result so that a re-audit knows where the DOI came from.
+    if (ref.doi) evidence.doiSource = ref.doiReliable ? "deposited" : "extracted";
 
     return {
       id: crypto.randomUUID(),
@@ -1019,6 +1082,7 @@ export async function ingestLivePreprint(params: {
     doi: parsed.doi,
     jatsXmlUrl: work.jatsXmlUrl,
     pdfUrl: parsed.arxivId ? null : work.pdfUrl,
+    authors: work.authors,
   });
 
   // Reference list: prefer the manuscript's own numbered list; fall back to Crossref's deposit.

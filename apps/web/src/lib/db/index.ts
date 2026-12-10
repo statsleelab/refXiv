@@ -3,9 +3,16 @@ import { hashSecret, isAuthRequired, type AuthContext } from "../auth";
 import { computeMerkleRoot, sha256Hex, signReceiptPayload } from "../crypto";
 import {
   extractReferenceIds,
+  CONVERTER_VERSION,
+  isLegacyConversion,
   manuscriptFromBytes,
+  matchUploadToPaper,
+  redactContacts,
+  refetchForReconversion,
+  type ConvertedManuscript,
+  type ReconversionFailure,
+  type UploadMatch,
   renderManuscriptDocument,
-  stripIdentityBlocks,
   verifyQuotes,
   MAX_MANUSCRIPT_CHARS,
   type ManuscriptText,
@@ -15,6 +22,7 @@ import {
   ingestLivePreprint,
   normalizePreprintIdentifier,
   scanForPromptInjection,
+  biorxivJatsUrlForVersion,
   verifyPaperCitations,
 } from "../ingest";
 import { fullTextIsPublic, licenseAllowsRedistribution, licenseLabel, normalizeLicense } from "../license";
@@ -30,8 +38,9 @@ import {
   isCountedReview,
   whyNotCounted,
 } from "../scoring";
-import { getBlobText, putBlob } from "../storage";
+import { getBlobBytes, getBlobText, putBlob } from "../storage";
 import { sqliteStore, type ManuscriptUploadRecord } from "./sqlite";
+import { UNBLINDING_SOURCES } from "../types";
 import type {
   ArchiveBatch,
   AuthStatus,
@@ -101,6 +110,7 @@ export async function getManuscriptDocument(idOrCanonical: string): Promise<
   if (!paper) return { status: "not_found" };
   const ms = await getManuscript(paper);
   if (!ms) return { status: "no_full_text", paper };
+  const legacy = isLegacyConversion(ms);
   return {
     status: "ok",
     paper,
@@ -108,25 +118,39 @@ export async function getManuscriptDocument(idOrCanonical: string): Promise<
       canonicalId: paper.canonicalId,
       title: paper.title,
       source: ms.source,
-      text: ms.text,
+      // Text from the older converter is served as stored (quotes were checked against it), except
+      // that contact details are masked on the way out.
+      text: legacy ? redactContacts(ms.text) : ms.text,
+      legacyNote: legacy ? legacyConversionNote(ms) : undefined,
       references: ms.references,
       licenseNote: licenseAllowsRedistribution(paper.license)
         ? `${licenseLabel(paper.license)}. Source: ${paper.sourceUrl}`
         : `${licenseLabel(paper.license)}. Shown to signed-in reviewers for the purpose of review only; do not redistribute. Source: ${paper.sourceUrl}`,
+      identityResidue: Boolean(ms.identityResidue),
     }),
   };
 }
 
+function legacyConversionNote(ms: ManuscriptText): string {
+  const base =
+    "this text was made by an older converter and has not been converted again. Author names and affiliations may remain near the top, and part of the first page may be missing.";
+  return ms.reconversion ? `${base} Last attempt (${ms.reconversion.at.slice(0, 10)}): ${ms.reconversion.note}` : base;
+}
+
 type ManuscriptFailure = { ok: false; status: number; error: string; message: string };
 
-/** Converts an uploaded file and checks that it is this paper. Nothing is stored here. */
+/**
+ * Converts an uploaded file and compares it with the paper. Nothing is stored here. Only a file
+ * that carries another paper's identifier is refused outright; a file that matches on nothing is
+ * returned with `match.confident` false, for a person to decide.
+ */
 async function convertUpload(
   paper: PaperRecord,
   bytes: Uint8Array,
   contentType: string,
   source: string
-): Promise<{ ok: true; ms: ManuscriptText; flags: PaperRecord["injectionFlags"] } | ManuscriptFailure> {
-  const converted = await manuscriptFromBytes(bytes, contentType);
+): Promise<{ ok: true; ms: ManuscriptText; flags: PaperRecord["injectionFlags"]; match: UploadMatch } | ManuscriptFailure> {
+  const converted = await manuscriptFromBytes(bytes, contentType, { authors: paper.authors });
   if (!converted || converted.text.length < 4000) {
     return {
       ok: false,
@@ -135,23 +159,36 @@ async function convertUpload(
       message: "Could not extract at least 4,000 characters of text. Upload the PDF, JATS XML, or plain text of the manuscript.",
     };
   }
-  // The upload must be this paper: the stored abstract has to appear in it (loosely).
-  const norm = (t: string) => t.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-  const probe = norm(paper.abstract).slice(40, 160);
-  if (probe.length >= 80 && !norm(converted.text).includes(probe)) {
+  const match = matchUploadToPaper(paper, converted);
+  if (match.identifier === "conflict") {
     return {
       ok: false,
       status: 422,
       error: "manuscript_mismatch",
-      message: "The uploaded text does not contain this paper's abstract, so it was not accepted.",
+      message: "The uploaded file carries a different paper's arXiv identifier, so it was not accepted.",
     };
   }
-  const scan = scanForPromptInjection(stripIdentityBlocks(converted.text).slice(0, MAX_MANUSCRIPT_CHARS), "full text");
+  // The converters have already removed author details; the text is stored as they return it.
+  const scan = scanForPromptInjection(converted.text.slice(0, MAX_MANUSCRIPT_CHARS), "full text");
   return {
     ok: true,
-    ms: { text: scan.sanitizedText, references: converted.references.slice(0, 600), source },
+    ms: {
+      text: scan.sanitizedText,
+      references: converted.references.slice(0, 600),
+      source,
+      ...(converted.identityResidue ? { identityResidue: true } : {}),
+      converterVersion: CONVERTER_VERSION,
+      convertedAt: new Date().toISOString(),
+      originalContentType: contentType || "application/octet-stream",
+    },
     flags: scan.flags.filter((f) => !f.pattern.startsWith("Zero-width")).map((f) => ({ ...f, severity: "warning" as const })),
+    match,
   };
+}
+
+/** Where the uploaded file behind a paper's text is kept. It is never served. */
+function originalKey(paper: PaperRecord): string {
+  return `manuscript-original/${paper.canonicalId.replace(/[^a-zA-Z0-9._-]/g, "_")}.bin`;
 }
 
 function manuscriptKey(paper: PaperRecord): string {
@@ -237,9 +274,11 @@ export async function saveUploadedManuscript(params: {
   contentType: string;
   uploaderHandle: string;
   operator?: boolean;
+  /** Operator only: install a file that no automatic signal ties to the paper, after checking it by hand. */
+  force?: boolean;
 }): Promise<
-  | { ok: true; pending: false; paper: PaperRecord; chars: number; references: number; recheck: ReviewRecheck }
-  | { ok: true; pending: true; paper: PaperRecord; chars: number; references: number; uploadId: string }
+  | { ok: true; pending: false; paper: PaperRecord; chars: number; references: number; recheck: ReviewRecheck; match: UploadMatch }
+  | { ok: true; pending: true; paper: PaperRecord; chars: number; references: number; uploadId: string; match: UploadMatch }
   | ManuscriptFailure
 > {
   const paper = await sqliteStore.getPaperByIdOrCanonical(params.paperId);
@@ -248,20 +287,42 @@ export async function saveUploadedManuscript(params: {
   if (params.operator) {
     const converted = await convertUpload(paper, params.bytes, params.contentType, "upload:operator");
     if (!converted.ok) return converted;
+    if (!converted.match.confident && !params.force) {
+      return {
+        ok: false,
+        status: 422,
+        error: "manuscript_unconfirmed",
+        message:
+          "Neither this paper's identifier, nor its title, nor a passage of its abstract was found in the file. If you have compared it with the source and it is the right manuscript, send it again with ?force=1.",
+      };
+    }
+    // The file itself is kept (never served) so the text can be made again when the converter improves.
+    await putBlob(originalKey(paper), Buffer.from(params.bytes));
     const done = await installManuscript(paper, converted.ms, converted.flags);
-    return { ok: true, pending: false, paper: done.paper, chars: converted.ms.text.length, references: converted.ms.references.length, recheck: done.recheck };
+    return { ok: true, pending: false, paper: done.paper, chars: converted.ms.text.length, references: converted.ms.references.length, recheck: done.recheck, match: converted.match };
   }
 
   if (paper.parsedPacketKey) {
     return { ok: false, status: 409, error: "full_text_exists", message: "This paper already has full text on RefXiv. Only the operator can replace it." };
   }
-  if (await sqliteStore.getPendingManuscriptUpload(paper.id)) {
+  const waiting = await sqliteStore.getPendingManuscriptUpload(paper.id);
+  // A held file that nothing ties to the paper must not keep the right file out of the queue.
+  const waitingMatch = waiting ? (await readPendingUpload(waiting.blobKey))?.match ?? null : null;
+  const waitingIsWeak = Boolean(waiting) && waitingMatch !== null && !waitingMatch.confident;
+  if (waiting && !waitingIsWeak) {
     return { ok: false, status: 409, error: "upload_pending", message: "An upload for this paper is already waiting for the operator's check." };
   }
   const converted = await convertUpload(paper, params.bytes, params.contentType, `upload:${params.uploaderHandle}`);
   if (!converted.ok) return converted;
+  if (waiting) {
+    if (!converted.match.confident) {
+      return { ok: false, status: 409, error: "upload_pending", message: "An upload for this paper is already waiting for the operator's check." };
+    }
+    await sqliteStore.decideManuscriptUpload(waiting.id, "rejected", "Superseded by an upload that matches the paper's identifier, title or abstract.");
+  }
   const uploadId = `msu_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
-  const blobKey = await putBlob(`manuscript-pending/${uploadId}.json`, JSON.stringify({ ms: converted.ms, flags: converted.flags }));
+  const blobKey = await putBlob(`manuscript-pending/${uploadId}.json`, JSON.stringify({ ms: converted.ms, flags: converted.flags, match: converted.match }));
+  await putBlob(`manuscript-pending/${uploadId}.orig`, Buffer.from(params.bytes));
   await sqliteStore.insertManuscriptUpload({
     id: uploadId,
     paperId: paper.id,
@@ -275,15 +336,17 @@ export async function saveUploadedManuscript(params: {
     createdAt: new Date().toISOString(),
     decidedAt: null,
   });
-  return { ok: true, pending: true, paper, chars: converted.ms.text.length, references: converted.ms.references.length, uploadId };
+  return { ok: true, pending: true, paper, chars: converted.ms.text.length, references: converted.ms.references.length, uploadId, match: converted.match };
 }
 
-async function readPendingUpload(blobKey: string): Promise<{ ms: ManuscriptText; flags: PaperRecord["injectionFlags"] } | null> {
+async function readPendingUpload(
+  blobKey: string
+): Promise<{ ms: ManuscriptText; flags: PaperRecord["injectionFlags"]; match: UploadMatch | null } | null> {
   const raw = await getBlobText(blobKey);
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as { ms: ManuscriptText; flags: PaperRecord["injectionFlags"] };
-    return typeof parsed?.ms?.text === "string" ? { ms: parsed.ms, flags: parsed.flags ?? [] } : null;
+    const parsed = JSON.parse(raw) as { ms: ManuscriptText; flags: PaperRecord["injectionFlags"]; match?: UploadMatch };
+    return typeof parsed?.ms?.text === "string" ? { ms: parsed.ms, flags: parsed.flags ?? [], match: parsed.match ?? null } : null;
   } catch {
     return null;
   }
@@ -326,6 +389,9 @@ export async function getManuscriptUploadForOperator(id: string) {
     ...publicUpload(u),
     paper: paper ? { canonicalId: paper.canonicalId, title: paper.title, sourceUrl: paper.sourceUrl, hasFullText: Boolean(paper.parsedPacketKey) } : null,
     text: held?.ms.text ?? null,
+    // What tied the file to the paper automatically; all false means only your comparison can.
+    match: held?.match ?? null,
+    identityResidue: Boolean(held?.ms.identityResidue),
     referenceList: held?.ms.references ?? [],
     injectionFlags: held?.flags ?? [],
   };
@@ -363,6 +429,8 @@ export async function decideManuscriptUpload(params: {
   }
   const held = await readPendingUpload(u.blobKey);
   if (!held) return { ok: false, status: 410, error: "upload_missing", message: "The held file is no longer on disk; ask for a new upload." };
+  const heldOriginal = await getBlobBytes(u.blobKey.replace(/\.json$/, ".orig"));
+  if (heldOriginal) await putBlob(originalKey(paper), Buffer.from(heldOriginal));
   const done = await installManuscript(paper, held.ms, held.flags);
   await sqliteStore.decideManuscriptUpload(u.id, "approved", note);
   return { ok: true, status: "approved", paper: done.paper, recheck: done.recheck };
@@ -385,6 +453,176 @@ export async function setPaperLicense(paperId: string, raw: string | null): Prom
   }
   await sqliteStore.setPaperLicense(paper.id, license);
   return { ok: true, paper: (await sqliteStore.getPaperByIdOrCanonical(paper.id))! };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Converting stored text again
+// ---------------------------------------------------------------------------------------------
+
+export type ConversionState = "current" | "legacy" | ReconversionFailure;
+
+function conversionState(ms: ManuscriptText): ConversionState {
+  if (!isLegacyConversion(ms)) return "current";
+  return ms.reconversion?.status ?? "legacy";
+}
+
+/** Operator view: which converter made each stored text, and how the last attempt to redo it went. */
+export async function listManuscriptConversions() {
+  const papers = (await sqliteStore.getAllPapers()).filter((p) => p.parsedPacketKey);
+  const rows = [];
+  for (const paper of papers) {
+    const ms = await getManuscript(paper);
+    if (!ms) continue;
+    rows.push({
+      canonicalId: paper.canonicalId,
+      version: paper.version,
+      source: ms.source,
+      chars: ms.text.length,
+      converterVersion: ms.converterVersion ?? 1,
+      state: conversionState(ms),
+      identityResidue: Boolean(ms.identityResidue) || isLegacyConversion(ms),
+      lastAttempt: ms.reconversion ?? null,
+    });
+  }
+  return { currentConverterVersion: CONVERTER_VERSION, papers: rows };
+}
+
+export interface ReconversionResult {
+  canonicalId: string;
+  /** reconverted = new text installed; would_reconvert = dry run of the same; the rest left the stored text as it was. */
+  outcome: "reconverted" | "would_reconvert" | "already_current" | "no_full_text" | ReconversionFailure;
+  note: string;
+  source?: string;
+  oldChars?: number;
+  newChars?: number;
+  identityResidue?: boolean;
+  /** Reviews whose quotes are (or would be) no longer found, and ones newly found, in the new text. */
+  reviews?: { checked: number; noLongerVerified: string[]; nowVerified: string[] };
+}
+
+/**
+ * Makes a paper's stored text again with the current converter, from the uploaded file kept beside
+ * it or from the same source and version it was first fetched from. The stored text is replaced
+ * only when the new conversion is tied to the paper and is not suspiciously shorter; on any other
+ * outcome the old text stays, keeps its warning, and the reason is recorded with it.
+ *
+ * What does not change: the paper's licence and who may read the text, the source label, the
+ * citation audit (it is only run when a paper has none), review records, receipts and archive
+ * batches. Reviews are re-checked against the new text under the usual rule, exactly as when an
+ * operator replaces a manuscript.
+ */
+export async function reconvertManuscript(
+  idOrCanonical: string,
+  opts: { dryRun?: boolean; force?: boolean } = {}
+): Promise<ReconversionResult | null> {
+  const paper = await sqliteStore.getPaperByIdOrCanonical(idOrCanonical);
+  if (!paper) return null;
+  const old = await getManuscript(paper);
+  const base = { canonicalId: paper.canonicalId };
+  if (!old) return { ...base, outcome: "no_full_text", note: "No full text is stored for this paper." };
+  if (!isLegacyConversion(old) && !opts.force) {
+    return { ...base, outcome: "already_current", note: `Already made by converter ${CONVERTER_VERSION}.`, source: old.source, oldChars: old.text.length };
+  }
+
+  const failed = async (status: ReconversionFailure, note: string): Promise<ReconversionResult> => {
+    // Recorded with the stored text, which is otherwise untouched and keeps its warning.
+    if (!opts.dryRun && paper.parsedPacketKey) {
+      await putBlob(paper.parsedPacketKey, JSON.stringify({ ...old, reconversion: { status, at: new Date().toISOString(), note } }));
+    }
+    return { ...base, outcome: status, note, source: old.source, oldChars: old.text.length };
+  };
+
+  let converted: ConvertedManuscript;
+  let source = old.source;
+  let originalContentType: string | undefined;
+  const original = old.source.startsWith("upload:") ? await getBlobBytes(originalKey(paper)) : null;
+  if (original) {
+    originalContentType = old.originalContentType;
+    const fromFile = await manuscriptFromBytes(original, originalContentType ?? "", { authors: paper.authors });
+    if (!fromFile || fromFile.text.length < 4000) return failed("needs_original", "The uploaded file kept for this paper could not be converted. Upload the original file again.");
+    converted = fromFile;
+  } else {
+    const doi = paper.canonicalId.match(/(10\.\d{4,9}\/\S+)$/)?.[1];
+    const server = paper.sourceType === "biorxiv" || paper.sourceType === "medrxiv" ? paper.sourceType : null;
+    const jatsXmlUrl = old.source.startsWith("jats-xml") && doi && server ? await biorxivJatsUrlForVersion(doi, server, paper.version) : null;
+    const fetched = await refetchForReconversion({
+      canonicalId: paper.canonicalId,
+      version: paper.version,
+      previousSource: old.source,
+      pdfUrl: paper.sourceType === "arxiv" ? null : paper.pdfUrl,
+      jatsXmlUrl,
+      authors: paper.authors,
+    });
+    if (!fetched.ok) return failed(fetched.status, fetched.note);
+    converted = fetched.converted;
+    source = fetched.source;
+  }
+
+  const match = matchUploadToPaper(paper, converted);
+  if (!match.confident) {
+    return failed("mismatch", "The file obtained now could not be tied to this paper by identifier, title or abstract, so the stored text was kept.");
+  }
+  if (match.versionNote) return failed("mismatch", `${match.versionNote} The stored text was kept.`);
+  // The old converter kept page stamps and title blocks, so some shrinkage is expected; a large one is not.
+  if (converted.text.length < old.text.length * 0.7 && !opts.force) {
+    return failed(
+      "needs_review",
+      `The new conversion has ${converted.text.length} characters against ${old.text.length} stored. Compare them by hand; repeat with force to accept the new one.`
+    );
+  }
+
+  const scan = scanForPromptInjection(converted.text.slice(0, MAX_MANUSCRIPT_CHARS), "full text");
+  const ms: ManuscriptText = {
+    text: scan.sanitizedText,
+    references: converted.references.slice(0, 600),
+    source,
+    ...(converted.identityResidue ? { identityResidue: true } : {}),
+    converterVersion: CONVERTER_VERSION,
+    convertedAt: new Date().toISOString(),
+    ...(originalContentType ? { originalContentType } : {}),
+  };
+  const flags = scan.flags.filter((f) => !f.pattern.startsWith("Zero-width")).map((f) => ({ ...f, severity: "warning" as const }));
+  const summary = { ...base, source, oldChars: old.text.length, newChars: ms.text.length, identityResidue: Boolean(ms.identityResidue) };
+
+  if (opts.dryRun) {
+    const reviews = await sqliteStore.getReviewsByPaper(paper.id);
+    const out = { checked: reviews.length, noLongerVerified: [] as string[], nowVerified: [] as string[] };
+    for (const r of reviews) {
+      const is = verifyQuotes(ms.text, paper.abstract, r.findings).grounded;
+      const was = r.evidenceLevel === "full_text_verified";
+      if (was && !is) out.noLongerVerified.push(r.id);
+      if (!was && is) out.nowVerified.push(r.id);
+    }
+    return { ...summary, outcome: "would_reconvert", note: "Dry run: nothing was changed.", reviews: out };
+  }
+  const done = await installManuscript(paper, ms, flags);
+  return {
+    ...summary,
+    outcome: "reconverted",
+    note: "The stored text was replaced by a new conversion and the paper's reviews were re-checked against it.",
+    reviews: done.recheck,
+  };
+}
+
+/**
+ * Runs `reconvertManuscript` over every stored text that is not current. One paper's failure never
+ * stops the rest, and a second run only touches what is still not current, so it is safe to repeat.
+ * Texts that need the original file uploaded are skipped unless `retryNeedsOriginal` is set, because
+ * asking the source again cannot help them.
+ */
+export async function reconvertAllManuscripts(opts: { dryRun?: boolean; limit?: number; retryNeedsOriginal?: boolean } = {}) {
+  const { papers } = await listManuscriptConversions();
+  const todo = papers.filter((p) => p.state !== "current" && (opts.retryNeedsOriginal || p.state !== "needs_original")).slice(0, opts.limit ?? 50);
+  const results: ReconversionResult[] = [];
+  for (const p of todo) {
+    try {
+      const r = await reconvertManuscript(p.canonicalId, { dryRun: opts.dryRun });
+      if (r) results.push(r);
+    } catch (err) {
+      results.push({ canonicalId: p.canonicalId, outcome: "source_unavailable", note: `Unexpected error: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  }
+  return { dryRun: Boolean(opts.dryRun), attempted: results.length, remaining: papers.filter((p) => p.state !== "current").length - results.filter((r) => r.outcome === "reconverted").length, results };
 }
 
 /** Operator-only: stop serving a paper's full text (wrong file, takedown request). Reviews are re-checked. */
@@ -530,7 +768,8 @@ export async function rerunCitationAuditForPaper(idOrCanonical: string) {
     rawText: c.rawText,
     doi: c.parsedDoi ?? undefined,
     arxivId: c.parsedArxiv ?? undefined,
-    doiReliable: false,
+    // The first audit records where each DOI came from; rows from before that are treated as extracted.
+    doiReliable: c.evidence?.doiSource === "deposited",
     title: c.parsedTitle ?? undefined,
     year: c.parsedYear ?? undefined,
     author: c.parsedAuthors ?? undefined,
@@ -623,6 +862,8 @@ function reviewerPacketView(paper: PaperRecord, task: ReviewTask) {
     // When true, GET manuscriptUrl needs your token (the licence does not allow public redistribution).
     manuscriptRequiresSignIn: Boolean(paper.parsedPacketKey) && !fullTextIsPublic(paper),
     license: paper.license ?? null,
+    // The served text is a conversion: say so wherever a reviewer decides what to rely on.
+    fullTextLimits: paper.parsedPacketKey ? "No figures; merged cells and column layout of tables may be lost. Use the original PDF for those and declare it in sourcesRead." : null,
     citationHealth: paper.citationHealth,
   };
 }
@@ -892,6 +1133,26 @@ export async function submitStructuredReview(
   const findings = input.findings.map((f, i) => ({ ...f, quoteVerified: quoteCheck.verified[i] }));
   const evidenceLevel: EvidenceLevel = !manuscript ? "no_full_text" : quoteCheck.grounded ? "full_text_verified" : "abstract_only";
 
+  // What was read, as declared. RefXiv's text is added when the quotes prove it was used.
+  const sourcesRead = input.sourcesRead.map((x) => ({ kind: x.kind, pages: x.pages?.trim() || null, note: x.note?.trim() || null }));
+  if (quoteCheck.verifiedCount > 0 && !sourcesRead.some((x) => x.kind === "refxiv_text")) {
+    sourcesRead.unshift({ kind: "refxiv_text", pages: null, note: null });
+  }
+  // "identity-blind" cannot stand when the reviewer opened a source that names the authors, or when
+  // the text RefXiv served is known to have author details left in it.
+  let blindingStatus = input.blindingStatus;
+  let blindingNote: string | null = null;
+  if (blindingStatus === "identity-blind") {
+    const unblinding = sourcesRead.find((x) => UNBLINDING_SOURCES.includes(x.kind));
+    if (unblinding) {
+      blindingStatus = "partially-unblinded";
+      blindingNote = `Blinding recorded as partially-unblinded: the review declares it read the ${unblinding.kind.replace(/_/g, " ")}, which shows the authors.`;
+    } else if (manuscript?.identityResidue || isLegacyConversion(manuscript)) {
+      blindingStatus = "partially-unblinded";
+      blindingNote = "Blinding recorded as partially-unblinded: author details may remain in the text RefXiv serves for this paper.";
+    }
+  }
+
   const modelFamily = normalizeModelFamily(input.modelId, input.authorKind);
   // An ORCID iD appears on a review only when the account proved it by signing in at orcid.org;
   // whatever the request body claims is ignored.
@@ -921,13 +1182,14 @@ export async function submitStructuredReview(
     agentName: input.agentName,
     modelId: input.modelId,
     modelFamily,
-    blindingStatus: input.blindingStatus,
+    blindingStatus,
     verdict: input.verdict,
     contentSha256,
     authStatus,
     authMethod,
     evidenceLevel,
     quotesVerified: quoteCheck.verifiedCount,
+    ...(sourcesRead.length ? { sourcesRead } : {}),
     issuedAt,
   };
 
@@ -943,7 +1205,8 @@ export async function submitStructuredReview(
     modelId: input.modelId,
     modelFamily,
     skillsUsed: input.skillsUsed,
-    blindingStatus: input.blindingStatus,
+    blindingStatus,
+    sourcesRead,
     verdict: input.verdict,
     summary: input.summary,
     findings,
@@ -958,7 +1221,7 @@ export async function submitStructuredReview(
     receiptPayload,
     receiptSigEd25519: signReceiptPayload(receiptPayload),
     admissionStatus: "admitted",
-    admissionNotes: gate.reason,
+    admissionNotes: [gate.reason, blindingNote].filter(Boolean).join(" ") || null,
     pointsAwarded: 0,
     githubArchiveCommit: null,
     createdAt: issuedAt,
@@ -983,6 +1246,10 @@ export async function submitStructuredReview(
       `Only ${quoteCheck.verifiedCount} of the required ${quoteCheck.required} findings carry a 'quote' found in the manuscript text outside the abstract, so the review does not count. Quote verbatim from GET /api/v1/papers/${paper.canonicalId}/manuscript.`
     );
   }
+  if (blindingNote) notes.push(blindingNote);
+  notes.push(
+    "A verified quote shows that the passage is in the text RefXiv serves. It does not show that figures, table layout, or the rest of the paper were checked; declare those in `sourcesRead`."
+  );
   notes.push("Points are not awarded at submission; each finding earns points when a verified human confirms it.");
 
   return {

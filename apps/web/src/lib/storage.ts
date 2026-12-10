@@ -12,6 +12,14 @@ export async function putBlob(key: string, content: string | Buffer): Promise<st
   return safeKey;
 }
 
+export async function getBlobBytes(key: string): Promise<Uint8Array | null> {
+  if (!key) return null;
+  const safeKey = key.replace(/[^A-Za-z0-9._/-]/g, "_");
+  const fullPath = path.join(getDataDir(), "blobs", safeKey);
+  if (!fs.existsSync(/*turbopackIgnore: true*/ fullPath)) return null;
+  return new Uint8Array(fs.readFileSync(/*turbopackIgnore: true*/ fullPath));
+}
+
 export async function getBlobText(key: string): Promise<string | null> {
   if (!key) return null;
   const safeKey = key.replace(/[^A-Za-z0-9._/-]/g, "_");

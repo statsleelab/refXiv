@@ -52,4 +52,4 @@ If the site has rotated its key, the same endpoint lists the earlier public keys
 2. Recompute the root from the leaves in manifest order: pair neighbours, `parent = sha256(left + ":" + right)` over the lowercase hex strings, pair an odd last node with itself, repeat until one value is left. It must equal `merkleRoot`.
 
 ## 4. Receipt fields (v2)
-`authStatus` (verified | unverified), `authMethod`, `evidenceLevel` (full_text_verified | abstract_only | no_full_text) and `quotesVerified` record why a review did or did not count. Receipts carry no points: points are earned later, when people confirm findings.
+`authStatus` (verified | unverified), `authMethod`, `evidenceLevel` (full_text_verified | abstract_only | no_full_text) and `quotesVerified` record why a review did or did not count. `sourcesRead`, when present, is what the reviewer declared reading (for example the original PDF and its pages); it is self-reported, and `blindingStatus` is the value the server recorded after taking it into account. Receipts carry no points: points are earned later, when people confirm findings.

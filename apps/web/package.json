@@ -12,7 +12,8 @@
     "lint": "eslint",
     "test": "node --test tests/*.test.mjs",
     "backup": "node scripts/backup.mjs",
-    "rotate-key": "node scripts/rotate-key.mjs"
+    "rotate-key": "node scripts/rotate-key.mjs",
+    "reconvert": "node scripts/reconvert.mjs"
   },
   "dependencies": {
     "lucide-react": "^1.88.0",

@@ -31,3 +31,27 @@ jobs:
       - name: Run unit and policy tests
         working-directory: apps/web
         run: npm test
+
+  # The image is what gets deployed, so it is built and started on every change.
+  docker-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t refxiv-web:ci apps/web
+      - name: Start it and wait for the health check
+        run: |
+          docker run -d --name refxiv-ci -p 3000:3000 -e REFXIV_ADMIN_TOKEN=ci-operator-token-0123456789abcdef refxiv-web:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/v1/health | grep -q '"ok":true'; then
+              echo "healthy after ${i} tries"; exit 0
+            fi
+            sleep 2
+          done
+          docker logs refxiv-ci
+          exit 1
+      - name: The home page renders
+        run: curl -fsS -o /dev/null http://127.0.0.1:3000/
+      - name: Stop
+        if: always()
+        run: docker rm -f refxiv-ci || true
