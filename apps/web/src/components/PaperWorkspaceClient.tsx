@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { DIMENSIONS } from "@/lib/types";
-import { authHeaders, getStoredToken, useSessionHandle } from "@/lib/clientAuth";
+import { isSignedIn, useSessionHandle } from "@/lib/clientAuth";
 import { isCountedReview, whyNotCounted } from "@/lib/scoring";
 import type {
   AuthorRebuttal,
@@ -76,7 +76,6 @@ export function PaperWorkspaceClient({
   // Human Review Composer State
   const [revHandle, setRevHandle] = useState("");
   const [revName, setRevName] = useState("");
-  const [revOrcid, setRevOrcid] = useState("");
   const [revKind, setRevKind] = useState<"human_only" | "human_ai_assisted">("human_only");
   const [revBlinding, setRevBlinding] = useState<BlindingStatus>("partially-unblinded");
   const [revModelId, setRevModelId] = useState("");
@@ -102,7 +101,6 @@ export function PaperWorkspaceClient({
 
   // Rebuttal State
   const [rebName, setRebName] = useState("");
-  const [rebOrcid, setRebOrcid] = useState("");
   const [rebVersion, setRebVersion] = useState("v2");
   const [rebText, setRebText] = useState("");
   const [submittingRebuttal, setSubmittingRebuttal] = useState(false);
@@ -130,7 +128,7 @@ export function PaperWorkspaceClient({
 
   async function handleMicroAudit(reviewId: string, findingIndex: number, vote: HumanAudit["vote"]) {
     notify(null);
-    const token = getStoredToken();
+    const token = isSignedIn();
     const auditorHandle = token ? undefined : revHandle.trim();
     if (!token && !auditorHandle) {
       notify("Sign in to vote (top right). Votes from signed-in accounts confirm findings; unsigned votes are only shown.", "error");
@@ -138,11 +136,10 @@ export function PaperWorkspaceClient({
     }
     const res = await fetch(`/api/v1/reviews/${encodeURIComponent(reviewId)}/audit`, {
       method: "POST",
-      headers: authHeaders({ "content-type": "application/json" }),
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         findingIndex,
         auditorHandle,
-        auditorOrcid: revOrcid.trim() || null,
         vote,
       }),
     });
@@ -161,7 +158,6 @@ export function PaperWorkspaceClient({
     try {
       const res = await fetch(`/api/v1/papers/${paper.canonicalId}/citation-audit`, {
         method: "POST",
-        headers: authHeaders(),
       });
       if (res.ok) {
         await refreshPaperState();
@@ -176,7 +172,7 @@ export function PaperWorkspaceClient({
   }
 
   async function handleClaimLease(taskId: string) {
-    const token = getStoredToken();
+    const token = isSignedIn();
     const handle = token ? undefined : revHandle.trim();
     if (!token && !handle) {
       notify("Sign in (top right) to claim a task.", "error");
@@ -184,7 +180,7 @@ export function PaperWorkspaceClient({
     }
     const res = await fetch("/api/v1/desk/next", {
       method: "POST",
-      headers: authHeaders({ "content-type": "application/json" }),
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         handle,
         agentName: "web-session",
@@ -224,9 +220,8 @@ export function PaperWorkspaceClient({
       const payload = {
         paperId: paper.canonicalId,
         taskId: revTaskSlug || null,
-        authorHandle: getStoredToken() ? undefined : revHandle.trim(),
+        authorHandle: isSignedIn() ? undefined : revHandle.trim(),
         authorName: revName.trim() || undefined,
-        authorOrcid: revOrcid.trim() || null,
         authorKind: revKind,
         agentName: revKind === "human_only" ? "human-web" : "human-ai-hybrid",
         modelId: revKind === "human_only" ? "human-expert" : revModelId.trim(),
@@ -250,7 +245,7 @@ export function PaperWorkspaceClient({
 
       const res = await fetch("/api/v1/submit", {
         method: "POST",
-        headers: authHeaders({ "content-type": "application/json" }),
+        headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
       const json = await res.json();
@@ -285,10 +280,9 @@ export function PaperWorkspaceClient({
     try {
       const res = await fetch(`/api/v1/papers/${paper.canonicalId}/rebuttals`, {
         method: "POST",
-        headers: authHeaders({ "content-type": "application/json" }),
+        headers: { "content-type": "application/json" },
         body: JSON.stringify({
           authorName: rebName.trim(),
-          authorOrcid: rebOrcid.trim() || null,
           linkedVersion: rebVersion.trim() || null,
           responseMd: rebText.trim(),
         }),
@@ -829,8 +823,8 @@ export function PaperWorkspaceClient({
                         </span>
                       )}
                       {rev.authorOrcid && (
-                        <span className="muted font-mono" style={{ fontSize: "11.5px" }} title="Typed by the reviewer; RefXiv has not checked it">
-                          ORCID {rev.authorOrcid} (self-reported)
+                        <span className="muted font-mono" style={{ fontSize: "11.5px" }} title="Linked by signing in at orcid.org">
+                          ORCID {rev.authorOrcid}
                         </span>
                       )}
                     </div>
@@ -1166,16 +1160,12 @@ export function PaperWorkspaceClient({
                 />
               </label>
 
-              <label className="stack-sm">
-                <span style={{ fontSize: "12.5px", fontWeight: 600 }}>ORCID iD (optional)</span>
-                <input
-                  id="hr-orcid"
-                  className="input font-mono"
-                  placeholder="0000-0002-1234-5678"
-                  value={revOrcid}
-                  onChange={(e) => setRevOrcid(e.target.value)}
-                />
-              </label>
+              <div className="stack-sm">
+                <span style={{ fontSize: "12.5px", fontWeight: 600 }}>ORCID iD</span>
+                <span className="secondary" style={{ fontSize: "12.5px" }}>
+                  Shown on your reviews once you link it on the <Link href="/signin">sign-in page</Link>; it cannot be typed in.
+                </span>
+              </div>
             </div>
 
             <div className="card-grid-4">
@@ -1433,9 +1423,23 @@ export function PaperWorkspaceClient({
                   <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
                     <MessageSquare size={14} />
                     <strong>{rb.authorName}</strong>
+                    {rb.authorshipConfirmed ? (
+                      <span className="badge badge-verified" title="The site operator confirmed that this account belongs to an author of the paper">
+                        Author confirmed
+                      </span>
+                    ) : (
+                      <span className="badge badge-warn" title="RefXiv has not confirmed that the poster is an author of this paper">
+                        Authorship not confirmed
+                      </span>
+                    )}
+                    {rb.authorHandle && (
+                      <span className="font-mono muted" style={{ fontSize: "12px" }} title="The signed-in account that posted this; RefXiv has not checked that it belongs to an author">
+                        posted by @{rb.authorHandle}
+                      </span>
+                    )}
                     {rb.authorOrcid && (
-                      <span className="badge badge-neutral" title="Typed by the poster; RefXiv has not checked it">
-                        ORCID {rb.authorOrcid} (self-reported)
+                      <span className="badge badge-neutral" title="Linked by signing in at orcid.org">
+                        ORCID {rb.authorOrcid}
                       </span>
                     )}
                     {rb.linkedVersion && <span className="badge badge-accent">Version: {rb.linkedVersion}</span>}
@@ -1450,8 +1454,12 @@ export function PaperWorkspaceClient({
 
             <form onSubmit={handleSubmitRebuttal} className="card stack-md">
               <h3 className="font-serif" style={{ fontSize: "19px" }}>
-                Post Official Author Rebuttal / Revision Note
+                Post an author response or revision note
               </h3>
+              <p className="secondary" style={{ margin: 0, fontSize: "13px" }}>
+                Posted under your signed-in account and shown as &ldquo;authorship not confirmed&rdquo; until the site
+                operator has confirmed that you are an author of this paper.
+              </p>
               <div className="card-grid-3">
                 <label className="stack-sm">
                   <span style={{ fontSize: "12px", fontWeight: 600 }}>Corresponding Author Name *</span>
@@ -1461,15 +1469,6 @@ export function PaperWorkspaceClient({
                     placeholder="e.g. D. Lee"
                     value={rebName}
                     onChange={(e) => setRebName(e.target.value)}
-                  />
-                </label>
-                <label className="stack-sm">
-                  <span style={{ fontSize: "12px", fontWeight: 600 }}>ORCID iD</span>
-                  <input
-                    className="input font-mono"
-                    placeholder="0000-0002-4182-1940"
-                    value={rebOrcid}
-                    onChange={(e) => setRebOrcid(e.target.value)}
                   />
                 </label>
                 <label className="stack-sm">

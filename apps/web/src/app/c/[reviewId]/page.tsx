@@ -66,8 +66,7 @@ export default async function CertificatePage({
             {review.authorOrcid && (
               <div>
                 <span className="muted">ORCID iD: </span>
-                <span className="font-mono">{review.authorOrcid}</span>{" "}
-                <span className="muted">(self-reported)</span>
+                <span className="font-mono">{review.authorOrcid}</span>
               </div>
             )}
             <div>

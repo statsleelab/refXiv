@@ -96,6 +96,46 @@ export function computeReviewPoints(review: ReviewRecord, reviewAudits: HumanAud
   return { points, confirmedFindings: confirmed, pendingFindings: review.findings.length - confirmed };
 }
 
+/**
+ * How many independent voices stand behind a set of counted reviews. Each verified account is one
+ * voice at most: an account with a human (or human + AI) review counts as one human; every other
+ * account can stand for one model family, and a family needs an account of its own. So three model
+ * ids submitted from one account are one family, not three.
+ */
+export function countIndependentVoices(counted: ReviewRecord[]): { modelFamilies: number; humans: number } {
+  const humanAccounts = new Set<string>();
+  const familiesByAccount = new Map<string, Set<string>>();
+  for (const r of counted) {
+    const account = r.authorHandle.toLowerCase();
+    if (r.authorKind === "human_only" || r.authorKind === "human_ai_assisted" || r.modelFamily === "Human") {
+      humanAccounts.add(account);
+    } else if (r.modelFamily) {
+      if (!familiesByAccount.has(account)) familiesByAccount.set(account, new Set());
+      familiesByAccount.get(account)!.add(r.modelFamily);
+    }
+  }
+  for (const account of humanAccounts) familiesByAccount.delete(account);
+
+  // Largest set of (account, family) pairs using each account and each family once.
+  const accounts = Array.from(familiesByAccount.keys());
+  const accountOfFamily = new Map<string, string>();
+  const assign = (account: string, seen: Set<string>): boolean => {
+    for (const family of familiesByAccount.get(account)!) {
+      if (seen.has(family)) continue;
+      seen.add(family);
+      const holder = accountOfFamily.get(family);
+      if (holder === undefined || assign(holder, seen)) {
+        accountOfFamily.set(family, account);
+        return true;
+      }
+    }
+    return false;
+  };
+  let modelFamilies = 0;
+  for (const account of accounts) if (assign(account, new Set())) modelFamilies += 1;
+  return { modelFamilies, humans: humanAccounts.size };
+}
+
 export interface ModelDistribution {
   mean: number;
   sd: number;
@@ -235,10 +275,11 @@ export function computePaperScorecard(
       });
     }
 
-    // Independence protection: group by (authorHandle || modelFamily) first
+    // One vote per account per dimension: however many reviews an account files, and whatever
+    // model ids it names in them, its scores are averaged into a single vote.
     const pairGroups = new Map<string, typeof eligibleEntries>();
     for (const item of eligibleEntries) {
-      const key = `${item.handle}::${item.modelFamily}`;
+      const key = item.handle.toLowerCase();
       if (!pairGroups.has(key)) pairGroups.set(key, []);
       pairGroups.get(key)!.push(item);
     }
@@ -269,20 +310,20 @@ export function computePaperScorecard(
       independentVotes: votes.length,
       rawContributions: eligibleEntries.length,
       uniqueHumans: new Set(votes.map((v) => v.handle)).size,
-      uniqueModels: new Set(votes.map((v) => v.modelFamily)).size,
+      uniqueModels: new Set(eligibleEntries.map((v) => v.modelFamily)).size,
       excludedNotCounted,
     };
   });
 
-  // Effective independence metrics across the whole paper
-  const independentModelFamilies = new Set(
-    counted.map((r) => r.modelFamily).filter((f) => f && f !== "Human")
+  // Independence is counted in accounts, because the model id on a review is self-reported: one
+  // account naming three models is still one reviewer.
+  const { modelFamilies: independentModelFamilies, humans: humanReviewsCount } = countIndependentVoices(counted);
+  const reviewerHandles = new Set(counted.map((r) => r.authorHandle.toLowerCase()));
+  const independentAuditors = new Set(
+    paperAudits.map((a) => a.auditorHandle.toLowerCase()).filter((h) => !reviewerHandles.has(h))
   ).size;
-  const humanReviewsCount = counted.filter(
-    (r) => r.authorKind === "human_only" || r.authorKind === "human_ai_assisted"
-  ).length;
 
-  const effectiveSampleSize = independentModelFamilies + humanReviewsCount * 1.5 + paperAudits.length * 0.25;
+  const effectiveSampleSize = independentModelFamilies + humanReviewsCount * 1.5 + independentAuditors * 0.25;
 
   const scoredDims = dimensions.filter((d) => d.calibratedMean !== null);
   const rawOverall = mean(dimensions.filter((d) => d.rawMean !== null).map((d) => d.rawMean!));

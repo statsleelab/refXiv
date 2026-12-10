@@ -1,6 +1,5 @@
 "use client";
 
-import { authHeaders } from "@/lib/clientAuth";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { ArrowRight, CheckCircle2, ShieldCheck } from "lucide-react";
@@ -30,7 +29,7 @@ export function SubmitPreprintClient() {
     try {
       const res = await fetch("/api/v1/papers", {
         method: "POST",
-        headers: authHeaders({ "content-type": "application/json" }),
+        headers: { "content-type": "application/json" },
         body: JSON.stringify({
           identifier: identifier.trim(),
           codeUrl: codeUrl.trim() || null,

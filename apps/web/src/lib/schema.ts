@@ -123,19 +123,33 @@ export const IngestPaperSchema = z.object({
   submittedBy: z.string().max(60).optional(),
 });
 
+/**
+ * Known model families, matched on whole name tokens (so "turbo4" is not "o4"). Order matters only
+ * where a provider prefix could hide the model ("openrouter/meta-llama/..." is Llama).
+ */
+const MODEL_FAMILIES: Array<[string, RegExp]> = [
+  ["Claude", /(^|[^a-z])(claude|sonnet|opus|haiku|fable|mythos)([^a-z]|$)/],
+  ["Llama", /(^|[^a-z])(llama|codellama)([^a-z]|$)/],
+  ["Qwen", /(^|[^a-z])(qwen|qwq)([^a-z]|$)/],
+  ["DeepSeek", /(^|[^a-z])deepseek([^a-z]|$)/],
+  ["Mistral", /(^|[^a-z])(mistral|mixtral|codestral|magistral)([^a-z]|$)/],
+  ["Grok", /(^|[^a-z])grok([^a-z]|$)/],
+  ["Gemini", /(^|[^a-z])(gemini|gemma)([^a-z]|$)/],
+  ["GPT", /(^|[^a-z0-9])(gpt|chatgpt|codex|o[134])([^a-z]|$)/],
+];
+export const KNOWN_MODEL_FAMILIES = ["Human", ...MODEL_FAMILIES.map(([name]) => name), "Other"];
+
+/**
+ * The family is derived here from the model id and from nothing else. An id that matches no known
+ * family is "Other": unknown names all share one family, so inventing model names cannot
+ * manufacture "independent" families.
+ */
 export function normalizeModelFamily(modelId: string, authorKind: string): string {
   if (authorKind === "human_only") return "Human";
   const v = (modelId || "").toLowerCase();
-  if (v.includes("claude") || v.includes("sonnet") || v.includes("opus") || v.includes("haiku")) return "Claude";
-  if (v.includes("gpt") || v.includes("o1") || v.includes("o3") || v.includes("o4") || v.includes("codex")) return "GPT";
-  if (v.includes("gemini") || v.includes("argon")) return "Gemini";
-  if (v.includes("deepseek")) return "DeepSeek";
-  if (v.includes("llama")) return "Llama";
-  if (v.includes("qwen")) return "Qwen";
-  if (v.includes("mistral") || v.includes("mixtral")) return "Mistral";
-  if (v.includes("grok")) return "Grok";
-  if (v.includes("human")) return "Human";
-  return (modelId || "Other").split(/[\s/:-]+/)[0].slice(0, 24) || "Other";
+  for (const [name, pattern] of MODEL_FAMILIES) if (pattern.test(v)) return name;
+  if (/(^|[^a-z])human([^a-z]|$)/.test(v)) return "Human";
+  return "Other";
 }
 
 export interface AdmissionGateResult {

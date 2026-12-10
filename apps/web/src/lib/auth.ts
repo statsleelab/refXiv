@@ -10,7 +10,8 @@ import { sqliteStore } from "./db/sqlite";
  *       a) an SSH signature made with a key listed on github.com/<handle>.keys,
  *       b) the GitHub device flow (when GITHUB_CLIENT_ID is configured),
  *       c) an invite minted by the operator (REFXIV_ADMIN_TOKEN);
- *   - or a per-request SSH signature on the submit endpoint.
+ *   - or, in a browser, a session cookie set after sign-in (the same kind of token, kept where
+ *     page scripts cannot read it).
  * Everything else is "unverified": accepted for the record (unless REFXIV_REQUIRE_AUTH=true),
  * shown separately, and never counted toward scores, coverage, points, or rankings.
  */
@@ -22,9 +23,47 @@ export interface AuthContext {
   handle: string;
   method: string;
   tokenId: string;
+  expiresAt: string;
+  /** How the token reached us: an Authorization header (agents, CLI) or the browser session cookie. */
+  via: "bearer" | "cookie";
 }
 
-type HeaderSource = { headers: { get(name: string): string | null } };
+type HeaderSource = { headers: { get(name: string): string | null }; method?: string };
+
+export const SESSION_COOKIE = "refxiv_session";
+const API_TOKEN_DAYS = 90;
+const BROWSER_SESSION_DAYS = 30;
+
+function ttlDays(envName: string, fallback: number): number {
+  const n = Number(process.env[envName]);
+  return Number.isFinite(n) && n >= 1 && n <= 3650 ? n : fallback;
+}
+
+function readCookie(req: HeaderSource, name: string): string | null {
+  const header = req.headers.get("cookie") || "";
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim() || null;
+  }
+  return null;
+}
+
+/**
+ * A browser attaches cookies to requests other sites make it send. So a cookie only authenticates
+ * a state-changing request when the browser says the request came from this site itself.
+ */
+function isSameOriginRequest(req: HeaderSource): boolean {
+  const site = req.headers.get("sec-fetch-site");
+  if (site) return site === "same-origin";
+  const origin = req.headers.get("origin");
+  const host = req.headers.get("x-forwarded-host") || req.headers.get("host");
+  if (!origin || !host) return false;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
 
 export function hashSecret(value: string): string {
   return crypto.createHash("sha256").update(value).digest("hex");
@@ -55,23 +94,59 @@ export function isAdminRequest(req: HeaderSource): boolean {
 }
 
 export async function authenticateRequest(req: HeaderSource): Promise<AuthContext | null> {
-  const presented = bearerToken(req);
+  const fromHeader = bearerToken(req);
+  // An Authorization header is authoritative: a bad one is not rescued by a cookie.
+  const presented = fromHeader ?? readCookie(req, SESSION_COOKIE);
   if (!presented || !presented.startsWith("rxv_")) return null;
+  const via = fromHeader ? "bearer" : "cookie";
+  if (via === "cookie") {
+    const method = (req.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && !isSameOriginRequest(req)) return null;
+  }
   const row = await sqliteStore.getApiTokenByHash(hashSecret(presented));
   if (!row) return null;
-  return { handle: row.handle, method: row.method, tokenId: row.id };
+  return { handle: row.handle, method: row.method, tokenId: row.id, expiresAt: row.expiresAt, via };
 }
 
-export async function issueApiToken(handle: string, method: string): Promise<string> {
+/** Every token expires: 90 days by default (REFXIV_TOKEN_TTL_DAYS), 30 for browser sessions. */
+export async function issueApiToken(
+  handle: string,
+  method: string,
+  opts: { browserSession?: boolean } = {}
+): Promise<string> {
   const token = `rxv_${crypto.randomBytes(32).toString("base64url")}`;
+  const days = opts.browserSession
+    ? ttlDays("REFXIV_SESSION_TTL_DAYS", BROWSER_SESSION_DAYS)
+    : ttlDays("REFXIV_TOKEN_TTL_DAYS", API_TOKEN_DAYS);
   await sqliteStore.insertApiToken({
     id: `tok_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
     handle,
     tokenHash: hashSecret(token),
     method,
+    expiresAt: new Date(Date.now() + days * 86_400_000).toISOString(),
   });
   await sqliteStore.ensureUser({ handle });
   return token;
+}
+
+export function sessionCookieOptions(maxAgeSeconds: number) {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: process.env.NODE_ENV === "production" && process.env.REFXIV_INSECURE_COOKIES !== "true",
+    path: "/",
+    maxAge: maxAgeSeconds,
+  };
+}
+
+export function browserSessionSeconds(): number {
+  return ttlDays("REFXIV_SESSION_TTL_DAYS", BROWSER_SESSION_DAYS) * 86_400;
+}
+
+/** Where a sign-in may send the browser afterwards: a path on this site, nothing else. */
+export function safeNextPath(next: string | null | undefined): string {
+  if (!next || !next.startsWith("/") || next.startsWith("//") || next.includes("\\") || /[\r\n]/.test(next)) return "/signin";
+  return next.slice(0, 500);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -194,6 +269,138 @@ export async function pollDeviceFlow(
   } catch (err) {
     return { status: "error", reason: err instanceof Error ? err.message : "GitHub unreachable" };
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Browser sign-in: GitHub's web flow (needs GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET)
+// ---------------------------------------------------------------------------------------------
+
+export function isGithubWebConfigured(): boolean {
+  return Boolean(process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET);
+}
+
+export function githubAuthorizeUrl(redirectUri: string, state: string): string {
+  const q = new URLSearchParams({
+    client_id: process.env.GITHUB_CLIENT_ID || "",
+    redirect_uri: redirectUri,
+    state,
+    allow_signup: "true",
+  });
+  // No scope is requested: the login name is public, and that is all RefXiv reads.
+  return `https://github.com/login/oauth/authorize?${q}`;
+}
+
+export async function completeGithubWebSignIn(
+  code: string,
+  redirectUri: string,
+  fetchImpl: FetchLike = fetch
+): Promise<{ ok: true; handle: string; token: string } | { ok: false; reason: string }> {
+  if (!isGithubWebConfigured()) return { ok: false, reason: "GitHub sign-in is not configured on this deployment." };
+  try {
+    const res = await fetchImpl("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/json" },
+      body: JSON.stringify({
+        client_id: process.env.GITHUB_CLIENT_ID,
+        client_secret: process.env.GITHUB_CLIENT_SECRET,
+        code,
+        redirect_uri: redirectUri,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const json = (await res.json()) as Record<string, unknown>;
+    if (!res.ok || json.error || !json.access_token) {
+      return { ok: false, reason: String(json.error_description || json.error || "GitHub did not return an access token") };
+    }
+    // The GitHub token is used once, to read the login, and is never stored.
+    const userRes = await fetchImpl("https://api.github.com/user", {
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${String(json.access_token)}`,
+        "user-agent": "RefXiv/1.0",
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    const user = (await userRes.json()) as Record<string, unknown>;
+    const login = typeof user.login === "string" ? user.login : "";
+    if (!userRes.ok || !HANDLE_PATTERN.test(login)) {
+      return { ok: false, reason: "Could not read the GitHub login for this authorization." };
+    }
+    return { ok: true, handle: login, token: await issueApiToken(login, "github-web", { browserSession: true }) };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : "GitHub unreachable" };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ORCID: a signed-in account proves an iD by signing in at orcid.org (needs ORCID_CLIENT_ID/SECRET)
+// ---------------------------------------------------------------------------------------------
+
+const ORCID_ID_PATTERN = /^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/;
+
+function orcidBase(): string {
+  return (process.env.ORCID_BASE_URL || "https://orcid.org").replace(/\/$/, "");
+}
+
+export function isOrcidConfigured(): boolean {
+  return Boolean(process.env.ORCID_CLIENT_ID && process.env.ORCID_CLIENT_SECRET);
+}
+
+export function orcidAuthorizeUrl(redirectUri: string, state: string): string {
+  const q = new URLSearchParams({
+    client_id: process.env.ORCID_CLIENT_ID || "",
+    response_type: "code",
+    scope: "/authenticate",
+    redirect_uri: redirectUri,
+    state,
+  });
+  return `${orcidBase()}/oauth/authorize?${q}`;
+}
+
+export async function completeOrcidLink(
+  handle: string,
+  code: string,
+  redirectUri: string,
+  fetchImpl: FetchLike = fetch
+): Promise<{ ok: true; orcidId: string } | { ok: false; reason: string }> {
+  if (!isOrcidConfigured()) return { ok: false, reason: "ORCID linking is not configured on this deployment." };
+  try {
+    const res = await fetchImpl(`${orcidBase()}/oauth/token`, {
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: process.env.ORCID_CLIENT_ID || "",
+        client_secret: process.env.ORCID_CLIENT_SECRET || "",
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+      }).toString(),
+      signal: AbortSignal.timeout(8000),
+    });
+    const json = (await res.json()) as Record<string, unknown>;
+    const orcidId = typeof json.orcid === "string" ? json.orcid : "";
+    if (!res.ok || !ORCID_ID_PATTERN.test(orcidId)) {
+      return { ok: false, reason: String(json.error_description || json.error || "ORCID did not confirm an iD") };
+    }
+    const saved = await sqliteStore.setVerifiedOrcid(handle, orcidId);
+    if (!saved.ok) return { ok: false, reason: "That ORCID iD is already linked to another RefXiv account." };
+    return { ok: true, orcidId };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : "ORCID unreachable" };
+  }
+}
+
+/** One-time value tying an OAuth round trip to the browser that started it. */
+export function newOauthState(): string {
+  return crypto.randomBytes(24).toString("base64url");
+}
+
+export function oauthStateMatches(expected: string | null | undefined, presented: string | null | undefined): boolean {
+  return Boolean(expected) && Boolean(presented) && timingSafeEqualStr(expected!, presented!);
+}
+
+export function readRequestCookie(req: HeaderSource, name: string): string | null {
+  return readCookie(req, name);
 }
 
 // ---------------------------------------------------------------------------------------------

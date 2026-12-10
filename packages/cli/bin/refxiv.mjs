@@ -177,7 +177,7 @@ async function main() {
       const res = await fetch(`${SITE}/api/v1/auth/whoami`, { headers: { authorization: `Bearer ${args.token}` } });
       const who = await res.json();
       if (!who.authenticated) {
-        console.error("That token was not recognised by", SITE);
+        console.error("That token was not recognised by", SITE, "(tokens expire; get a new one with `refxiv login`).");
         process.exit(1);
       }
       saveToken(args.token, who.handle);

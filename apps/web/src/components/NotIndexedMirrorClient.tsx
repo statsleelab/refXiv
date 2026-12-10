@@ -1,6 +1,5 @@
 "use client";
 
-import { authHeaders } from "@/lib/clientAuth";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { ArrowRight, Sparkles } from "lucide-react";
@@ -23,7 +22,7 @@ export function NotIndexedMirrorClient({
     try {
       const res = await fetch("/api/v1/papers", {
         method: "POST",
-        headers: authHeaders({ "content-type": "application/json" }),
+        headers: { "content-type": "application/json" },
         body: JSON.stringify({
           identifier,
           codeUrl: codeUrl.trim() || null,

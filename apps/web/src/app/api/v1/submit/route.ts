@@ -1,4 +1,3 @@
-import { verifyGithubSshSignature } from "@/lib/crypto";
 import { submitStructuredReview } from "@/lib/db";
 import { fail, json, limited, preflight, readJsonBody, resolveCaller } from "@/lib/http";
 import { SubmitReviewSchema } from "@/lib/schema";
@@ -28,23 +27,12 @@ export async function POST(req: NextRequest) {
   const data = parsed.data;
 
   try {
-    // Per-request SSH signature: an alternative to an API token for clients that sign every submission.
-    let sshVerified = false;
-    if (!auth && data.sshSignature && data.authorHandle) {
-      const unsignedCopy = { ...((body.value as Record<string, unknown>) || {}) };
-      delete unsignedCopy.sshSignature;
-      const check = await verifyGithubSshSignature(
-        data.authorHandle,
-        JSON.stringify(unsignedCopy),
-        data.sshSignature,
-        "refxiv-submit"
-      );
-      if (!check.valid) return fail(401, "invalid_ssh_signature", check.reason || "Signature verification failed");
-      sshVerified = true;
-    }
-    if (!auth && !sshVerified && denied) return denied;
+    // Identity comes from the API token only. A signature over the request body used to be accepted
+    // as an alternative, but it carried no nonce, so a captured submission could be replayed; SSH
+    // keys are still how a token is obtained (/api/v1/auth/challenge).
+    if (!auth && denied) return denied;
 
-    const result = await submitStructuredReview(data, { auth, sshVerified });
+    const result = await submitStructuredReview(data, { auth });
     if (!result.ok) {
       return json({ error: result.error, message: result.message, reviewId: result.reviewId }, result.status);
     }

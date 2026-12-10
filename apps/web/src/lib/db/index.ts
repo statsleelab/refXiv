@@ -30,7 +30,7 @@ import {
   whyNotCounted,
 } from "../scoring";
 import { getBlobText, putBlob } from "../storage";
-import { sqliteStore } from "./sqlite";
+import { sqliteStore, type ManuscriptUploadRecord } from "./sqlite";
 import type {
   ArchiveBatch,
   AuthStatus,
@@ -95,26 +95,16 @@ export async function getManuscriptDocument(idOrCanonical: string): Promise<
   };
 }
 
-/**
- * Lets a verified contributor supply the manuscript (PDF, JATS XML, HTML or plain text) for a paper
- * whose publisher does not serve full text to automated clients. Existing full text is never
- * overwritten here, so quotes already verified against it stay valid.
- */
-export async function saveUploadedManuscript(params: {
-  paperId: string;
-  bytes: Uint8Array;
-  contentType: string;
-  uploaderHandle: string;
-}): Promise<
-  | { ok: true; paper: PaperRecord; chars: number; references: number }
-  | { ok: false; status: number; error: string; message: string }
-> {
-  const paper = await sqliteStore.getPaperByIdOrCanonical(params.paperId);
-  if (!paper) return { ok: false, status: 404, error: "paper_not_found", message: "Paper not found." };
-  if (paper.parsedPacketKey) {
-    return { ok: false, status: 409, error: "full_text_exists", message: "This paper already has full text on RefXiv." };
-  }
-  const converted = await manuscriptFromBytes(params.bytes, params.contentType);
+type ManuscriptFailure = { ok: false; status: number; error: string; message: string };
+
+/** Converts an uploaded file and checks that it is this paper. Nothing is stored here. */
+async function convertUpload(
+  paper: PaperRecord,
+  bytes: Uint8Array,
+  contentType: string,
+  source: string
+): Promise<{ ok: true; ms: ManuscriptText; flags: PaperRecord["injectionFlags"] } | ManuscriptFailure> {
+  const converted = await manuscriptFromBytes(bytes, contentType);
   if (!converted || converted.text.length < 4000) {
     return {
       ok: false,
@@ -135,19 +125,29 @@ export async function saveUploadedManuscript(params: {
     };
   }
   const scan = scanForPromptInjection(stripIdentityBlocks(converted.text).slice(0, MAX_MANUSCRIPT_CHARS), "full text");
-  const ms: ManuscriptText = {
-    text: scan.sanitizedText,
-    references: converted.references.slice(0, 600),
-    source: `upload:${params.uploaderHandle}`,
+  return {
+    ok: true,
+    ms: { text: scan.sanitizedText, references: converted.references.slice(0, 600), source },
+    flags: scan.flags.filter((f) => !f.pattern.startsWith("Zero-width")).map((f) => ({ ...f, severity: "warning" as const })),
   };
-  const key = `manuscript/${paper.canonicalId.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
-  await putBlob(key, JSON.stringify(ms));
-  const bodyFlags = scan.flags
-    .filter((f) => !f.pattern.startsWith("Zero-width"))
-    .map((f) => ({ ...f, severity: "warning" as const }));
-  await sqliteStore.setPaperFullText(paper.id, key, ms.source, ms.text.length, [...paper.injectionFlags, ...bodyFlags]);
+}
 
-  // If ingestion found no reference list, audit the uploaded one.
+function manuscriptKey(paper: PaperRecord): string {
+  return `manuscript/${paper.canonicalId.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
+}
+
+/** Makes `ms` the paper's full text, audits its references if none were on file, and re-checks reviews. */
+async function installManuscript(
+  paper: PaperRecord,
+  ms: ManuscriptText,
+  flags: PaperRecord["injectionFlags"]
+): Promise<{ paper: PaperRecord; recheck: ReviewRecheck }> {
+  const key = manuscriptKey(paper);
+  await putBlob(key, JSON.stringify(ms));
+  // Body flags from an earlier text describe that text, so they are replaced, not accumulated.
+  const kept = paper.injectionFlags.filter((f) => f.location !== "full text");
+  await sqliteStore.setPaperFullText(paper.id, key, ms.source, ms.text.length, [...kept, ...flags]);
+
   const existing = await sqliteStore.getCitationsByPaper(paper.id);
   if (existing.length === 0 && ms.references.length > 0) {
     const { citations, health } = await verifyPaperCitations(
@@ -157,7 +157,205 @@ export async function saveUploadedManuscript(params: {
     await sqliteStore.replaceCitations(paper.id, citations, health);
   }
   const updated = (await sqliteStore.getPaperByIdOrCanonical(paper.id))!;
-  return { ok: true, paper: updated, chars: ms.text.length, references: ms.references.length };
+  return { paper: updated, recheck: await recheckReviewsAgainstManuscript(updated) };
+}
+
+export interface ReviewRecheck {
+  checked: number;
+  nowVerified: string[];
+  noLongerVerified: string[];
+}
+
+/**
+ * Quotes are proof of reading only against the text RefXiv currently serves. Whenever that text
+ * appears, changes or is removed, every review of the paper is checked again: reviews whose quotes
+ * are no longer found stop counting, and reviews written before the text arrived start counting if
+ * their quotes are in it. The signed receipt keeps what was true when the review was submitted.
+ */
+export async function recheckReviewsAgainstManuscript(paper: PaperRecord): Promise<ReviewRecheck> {
+  const manuscript = await getManuscript(paper);
+  const reviews = await sqliteStore.getReviewsByPaper(paper.id);
+  const out: ReviewRecheck = { checked: 0, nowVerified: [], noLongerVerified: [] };
+  const today = new Date().toISOString().slice(0, 10);
+  for (const r of reviews) {
+    out.checked += 1;
+    const check = verifyQuotes(manuscript?.text ?? null, paper.abstract, r.findings);
+    const level: EvidenceLevel = !manuscript ? "no_full_text" : check.grounded ? "full_text_verified" : "abstract_only";
+    const same = level === r.evidenceLevel && r.findings.every((f, i) => Boolean(f.quoteVerified) === check.verified[i]);
+    if (same) continue;
+    const was = r.evidenceLevel === "full_text_verified";
+    const is = level === "full_text_verified";
+    if (was && !is) out.noLongerVerified.push(r.id);
+    if (!was && is) out.nowVerified.push(r.id);
+    const note = !manuscript
+      ? `Re-checked ${today}: RefXiv no longer holds full text for this paper, so the quotes cannot be checked.`
+      : `Re-checked ${today} against the manuscript text now on RefXiv: ${check.verifiedCount} of ${check.required} required quotes found.`;
+    await sqliteStore.updateReviewEvidence(
+      r.id,
+      r.findings.map((f, i) => ({ ...f, quoteVerified: check.verified[i] })),
+      level,
+      check.verifiedCount,
+      [r.admissionNotes, note].filter(Boolean).join(" ")
+    );
+  }
+  await sqliteStore.syncTaskCoverage(paper.id);
+  return out;
+}
+
+/**
+ * A signed-in contributor can supply the manuscript (PDF, JATS XML, HTML or plain text) for a paper
+ * whose publisher does not serve full text to automated clients. Because quotes are checked against
+ * this text, an upload from a contributor is only held: it is not served and nothing is verified
+ * against it until the operator has compared it with the source and approved it. The operator's own
+ * upload takes effect at once and may replace existing text.
+ */
+export async function saveUploadedManuscript(params: {
+  paperId: string;
+  bytes: Uint8Array;
+  contentType: string;
+  uploaderHandle: string;
+  operator?: boolean;
+}): Promise<
+  | { ok: true; pending: false; paper: PaperRecord; chars: number; references: number; recheck: ReviewRecheck }
+  | { ok: true; pending: true; paper: PaperRecord; chars: number; references: number; uploadId: string }
+  | ManuscriptFailure
+> {
+  const paper = await sqliteStore.getPaperByIdOrCanonical(params.paperId);
+  if (!paper) return { ok: false, status: 404, error: "paper_not_found", message: "Paper not found." };
+
+  if (params.operator) {
+    const converted = await convertUpload(paper, params.bytes, params.contentType, "upload:operator");
+    if (!converted.ok) return converted;
+    const done = await installManuscript(paper, converted.ms, converted.flags);
+    return { ok: true, pending: false, paper: done.paper, chars: converted.ms.text.length, references: converted.ms.references.length, recheck: done.recheck };
+  }
+
+  if (paper.parsedPacketKey) {
+    return { ok: false, status: 409, error: "full_text_exists", message: "This paper already has full text on RefXiv. Only the operator can replace it." };
+  }
+  if (await sqliteStore.getPendingManuscriptUpload(paper.id)) {
+    return { ok: false, status: 409, error: "upload_pending", message: "An upload for this paper is already waiting for the operator's check." };
+  }
+  const converted = await convertUpload(paper, params.bytes, params.contentType, `upload:${params.uploaderHandle}`);
+  if (!converted.ok) return converted;
+  const uploadId = `msu_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const blobKey = await putBlob(`manuscript-pending/${uploadId}.json`, JSON.stringify({ ms: converted.ms, flags: converted.flags }));
+  await sqliteStore.insertManuscriptUpload({
+    id: uploadId,
+    paperId: paper.id,
+    uploaderHandle: params.uploaderHandle,
+    blobKey,
+    chars: converted.ms.text.length,
+    referencesCount: converted.ms.references.length,
+    contentSha256: sha256Hex(converted.ms.text),
+    status: "pending",
+    note: null,
+    createdAt: new Date().toISOString(),
+    decidedAt: null,
+  });
+  return { ok: true, pending: true, paper, chars: converted.ms.text.length, references: converted.ms.references.length, uploadId };
+}
+
+async function readPendingUpload(blobKey: string): Promise<{ ms: ManuscriptText; flags: PaperRecord["injectionFlags"] } | null> {
+  const raw = await getBlobText(blobKey);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { ms: ManuscriptText; flags: PaperRecord["injectionFlags"] };
+    return typeof parsed?.ms?.text === "string" ? { ms: parsed.ms, flags: parsed.flags ?? [] } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Operator view of uploads, newest decisions last; `withText` adds the held text for comparison with the source. */
+export async function listManuscriptUploads(status: ManuscriptUploadRecord["status"] | "all" = "pending") {
+  const uploads = await sqliteStore.listManuscriptUploads(status);
+  return Promise.all(
+    uploads.map(async (u) => {
+      const paper = await sqliteStore.getPaperByIdOrCanonical(u.paperId);
+      return {
+        ...publicUpload(u),
+        paper: paper ? { canonicalId: paper.canonicalId, title: paper.title, sourceUrl: paper.sourceUrl, hasFullText: Boolean(paper.parsedPacketKey) } : null,
+      };
+    })
+  );
+}
+
+function publicUpload(u: ManuscriptUploadRecord) {
+  return {
+    id: u.id,
+    uploaderHandle: u.uploaderHandle,
+    chars: u.chars,
+    references: u.referencesCount,
+    contentSha256: u.contentSha256,
+    status: u.status,
+    note: u.note,
+    createdAt: u.createdAt,
+    decidedAt: u.decidedAt,
+  };
+}
+
+export async function getManuscriptUploadForOperator(id: string) {
+  const u = await sqliteStore.getManuscriptUpload(id);
+  if (!u) return null;
+  const paper = await sqliteStore.getPaperByIdOrCanonical(u.paperId);
+  const held = await readPendingUpload(u.blobKey);
+  return {
+    ...publicUpload(u),
+    paper: paper ? { canonicalId: paper.canonicalId, title: paper.title, sourceUrl: paper.sourceUrl, hasFullText: Boolean(paper.parsedPacketKey) } : null,
+    text: held?.ms.text ?? null,
+    referenceList: held?.ms.references ?? [],
+    injectionFlags: held?.flags ?? [],
+  };
+}
+
+export async function decideManuscriptUpload(params: {
+  uploadId: string;
+  decision: "approve" | "reject";
+  note?: string | null;
+  replace?: boolean;
+}): Promise<
+  | { ok: true; status: "approved"; paper: PaperRecord; recheck: ReviewRecheck }
+  | { ok: true; status: "rejected" }
+  | ManuscriptFailure
+> {
+  const u = await sqliteStore.getManuscriptUpload(params.uploadId);
+  if (!u) return { ok: false, status: 404, error: "upload_not_found", message: "No such upload." };
+  if (u.status !== "pending") {
+    return { ok: false, status: 409, error: "already_decided", message: `This upload was already ${u.status}.` };
+  }
+  const note = params.note?.trim().slice(0, 500) || null;
+  if (params.decision === "reject") {
+    await sqliteStore.decideManuscriptUpload(u.id, "rejected", note);
+    return { ok: true, status: "rejected" };
+  }
+  const paper = await sqliteStore.getPaperByIdOrCanonical(u.paperId);
+  if (!paper) return { ok: false, status: 404, error: "paper_not_found", message: "The paper this upload belongs to no longer exists." };
+  if (paper.parsedPacketKey && !params.replace) {
+    return {
+      ok: false,
+      status: 409,
+      error: "full_text_exists",
+      message: "The paper has full text now. Send {\"replace\": true} to replace it; reviews are then re-checked against the new text.",
+    };
+  }
+  const held = await readPendingUpload(u.blobKey);
+  if (!held) return { ok: false, status: 410, error: "upload_missing", message: "The held file is no longer on disk; ask for a new upload." };
+  const done = await installManuscript(paper, held.ms, held.flags);
+  await sqliteStore.decideManuscriptUpload(u.id, "approved", note);
+  return { ok: true, status: "approved", paper: done.paper, recheck: done.recheck };
+}
+
+/** Operator-only: stop serving a paper's full text (wrong file, takedown request). Reviews are re-checked. */
+export async function removeManuscript(paperId: string): Promise<
+  { ok: true; paper: PaperRecord; recheck: ReviewRecheck } | ManuscriptFailure
+> {
+  const paper = await sqliteStore.getPaperByIdOrCanonical(paperId);
+  if (!paper) return { ok: false, status: 404, error: "paper_not_found", message: "Paper not found." };
+  if (!paper.parsedPacketKey) return { ok: false, status: 404, error: "no_full_text", message: "This paper has no full text on RefXiv." };
+  await sqliteStore.setPaperFullText(paper.id, null, null, 0);
+  const updated = (await sqliteStore.getPaperByIdOrCanonical(paper.id))!;
+  return { ok: true, paper: updated, recheck: await recheckReviewsAgainstManuscript(updated) };
 }
 
 export async function getAllPapersWithScorecards(filters?: {
@@ -564,7 +762,7 @@ export async function authorizeLease(
 
 export async function submitStructuredReview(
   input: SubmitReviewInput,
-  ctx: { auth: AuthContext | null; sshVerified?: boolean }
+  ctx: { auth: AuthContext | null }
 ) {
   type Failure = { ok: false; status: number; error: string; message: string; reviewId?: string };
   const fail = (status: number, error: string, message: string, extra?: Partial<Failure>): Failure => ({
@@ -586,10 +784,6 @@ export async function submitStructuredReview(
     handle = ctx.auth.handle;
     authStatus = "verified";
     authMethod = ctx.auth.method;
-  } else if (ctx.sshVerified && input.authorHandle) {
-    handle = input.authorHandle;
-    authStatus = "verified";
-    authMethod = "ssh-ed25519";
   } else {
     if (isAuthRequired()) {
       return fail(401, "authentication_required", "This deployment only accepts authenticated submissions. See /join.txt (AUTHENTICATE).");
@@ -623,6 +817,17 @@ export async function submitStructuredReview(
     leaseId = owned.lease.id;
   }
 
+  if (!resolvedTask) {
+    // A review filed against no task is still one per reviewer per paper.
+    const dup = (await sqliteStore.getReviewsByPaper(paper.id)).find(
+      (r) => !r.taskId && r.authStatus === authStatus && r.authorHandle.toLowerCase() === handle.toLowerCase()
+    );
+    if (dup) {
+      return fail(409, "duplicate_review", `@${handle} already submitted ${dup.id} for this paper without a task; withdraw it first or pick a task.`, {
+        reviewId: dup.id,
+      });
+    }
+  }
   if (resolvedTask) {
     const dup = await sqliteStore.findReviewByHandleAndTask(handle, authStatus, resolvedTask.id);
     if (dup) {
@@ -645,6 +850,9 @@ export async function submitStructuredReview(
   const evidenceLevel: EvidenceLevel = !manuscript ? "no_full_text" : quoteCheck.grounded ? "full_text_verified" : "abstract_only";
 
   const modelFamily = normalizeModelFamily(input.modelId, input.authorKind);
+  // An ORCID iD appears on a review only when the account proved it by signing in at orcid.org;
+  // whatever the request body claims is ignored.
+  const verifiedOrcid = authStatus === "verified" ? (await sqliteStore.getUserByHandle(handle))?.orcidId ?? null : null;
   const reviewId = `rev_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const receiptId = `rcpt_${reviewId}`;
   const issuedAt = new Date().toISOString();
@@ -665,7 +873,7 @@ export async function submitStructuredReview(
     paperCanonicalId: paper.canonicalId,
     taskSlug: resolvedTask?.slug ?? null,
     authorHandle: handle,
-    authorOrcid: input.authorOrcid || null,
+    authorOrcid: verifiedOrcid,
     authorKind: input.authorKind,
     agentName: input.agentName,
     modelId: input.modelId,
@@ -686,7 +894,7 @@ export async function submitStructuredReview(
     taskId: resolvedTask?.id ?? null,
     authorHandle: handle,
     authorName: input.authorName || handle,
-    authorOrcid: input.authorOrcid || null,
+    authorOrcid: verifiedOrcid,
     authorKind: input.authorKind,
     agentName: input.agentName,
     modelId: input.modelId,
@@ -698,11 +906,11 @@ export async function submitStructuredReview(
     findings,
     scores: gate.filteredScores,
     artifacts: input.artifacts,
-    authMode: authMethod === "none" ? "none" : authMethod === "ssh-ed25519" && !ctx.auth ? "ssh-ed25519" : "token",
+    authMode: authMethod === "none" ? "none" : "token",
     authStatus,
     evidenceLevel,
     quotesVerified: quoteCheck.verifiedCount,
-    sshSignature: input.sshSignature || null,
+    sshSignature: null,
     receiptId,
     receiptPayload,
     receiptSigEd25519: signReceiptPayload(receiptPayload),
@@ -715,11 +923,7 @@ export async function submitStructuredReview(
 
   const counted = isCountedReview(record);
   if (authStatus === "verified") {
-    await sqliteStore.ensureUser({
-      handle,
-      displayName: input.authorName || handle,
-      orcidId: input.authorOrcid || null,
-    });
+    await sqliteStore.ensureUser({ handle, displayName: input.authorName || handle });
   }
   await sqliteStore.insertReview(record, leaseId, counted);
 
@@ -796,7 +1000,6 @@ export async function recordHumanMicroAudit(params: {
   findingIndex: number;
   auth: AuthContext | null;
   auditorHandle?: string | null;
-  auditorOrcid?: string | null;
   vote: HumanAudit["vote"];
   evidenceNote?: string | null;
 }): Promise<{ ok: true; audit: HumanAudit; counted: boolean } | { ok: false; status: number; error: string; message: string }> {
@@ -818,14 +1021,15 @@ export async function recordHumanMicroAudit(params: {
   }
 
   const authStatus: AuthStatus = params.auth ? "verified" : "unverified";
-  if (params.auth) await sqliteStore.ensureUser({ handle, orcidId: params.auditorOrcid || null });
+  if (params.auth) await sqliteStore.ensureUser({ handle });
+  const auditorOrcid = params.auth ? (await sqliteStore.getUserByHandle(handle))?.orcidId ?? null : null;
 
   const audit = await sqliteStore.upsertAudit({
     id: `aud_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
     reviewId: review.id,
     findingIndex: params.findingIndex,
     auditorHandle: handle,
-    auditorOrcid: params.auditorOrcid || null,
+    auditorOrcid,
     vote: params.vote,
     evidenceNote: params.evidenceNote || null,
     authStatus,
@@ -839,7 +1043,6 @@ export async function recordAuthorRebuttal(params: {
   reviewId?: string | null;
   authorName: string;
   authorHandle?: string | null;
-  authorOrcid?: string | null;
   responseMd: string;
   linkedVersion?: string | null;
 }) {
@@ -852,7 +1055,10 @@ export async function recordAuthorRebuttal(params: {
     reviewId: params.reviewId || null,
     authorName: params.authorName,
     authorHandle: params.authorHandle || null,
-    authorOrcid: params.authorOrcid || null,
+    // Shown beside the response, so it is the account's proven iD or nothing.
+    authorOrcid: params.authorHandle ? (await sqliteStore.getUserByHandle(params.authorHandle))?.orcidId ?? null : null,
+    // Anyone signed in can post; only the operator can mark the poster as a confirmed author.
+    authorshipConfirmed: false,
     responseMd: params.responseMd,
     linkedVersion: params.linkedVersion || null,
     createdAt: new Date().toISOString(),

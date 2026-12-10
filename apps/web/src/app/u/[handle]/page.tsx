@@ -47,10 +47,10 @@ export default async function ContributorProfilePage({
                   href={`https://orcid.org/${profile.orcidId}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="badge badge-neutral"
-                  title="Typed by the contributor; RefXiv has not checked it"
+                  className="badge badge-verified"
+                  title="Linked by signing in at orcid.org"
                 >
-                  ORCID {profile.orcidId} (self-reported)
+                  ORCID {profile.orcidId}
                 </a>
               )}
               {profile.affiliation && <span className="secondary" style={{ fontSize: "13px" }}>{profile.affiliation}</span>}

@@ -294,6 +294,8 @@ export interface AuthorRebuttal {
   authorName: string;
   authorHandle: string | null;
   authorOrcid: string | null;
+  /** True only after the operator confirmed that the poster is an author of the paper. */
+  authorshipConfirmed: boolean;
   responseMd: string;
   linkedVersion: string | null;
   createdAt: string;

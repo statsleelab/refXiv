@@ -71,8 +71,8 @@ export function ContributorsClient({
                         @{c.handle}
                       </span>
                       {c.orcidId && (
-                        <span className="badge badge-neutral" title="Typed by the contributor; RefXiv has not checked it">
-                          ORCID (self-reported)
+                        <span className="badge badge-verified" title="Linked by signing in at orcid.org">
+                          ORCID
                         </span>
                       )}
                     </div>

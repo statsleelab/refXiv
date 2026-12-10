@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import type { PaperRecord, ReviewTask, TaskLease } from "@/lib/types";
-import { authHeaders, getStoredToken } from "@/lib/clientAuth";
+import { isSignedIn } from "@/lib/clientAuth";
 import { CopyCommandButton } from "./CopyCommandButton";
 import { FileText, Play } from "lucide-react";
 
@@ -47,14 +47,14 @@ export function DeskClient({ initialTasks }: { initialTasks: DeskItem[] }) {
 
   async function claimLease(taskId: string) {
     setStatusNotice(null);
-    const signedIn = Boolean(getStoredToken());
+    const signedIn = isSignedIn();
     if (!signedIn && !handle.trim()) {
       setStatusNotice({ kind: "error", text: "Sign in (top right) or enter your GitHub handle to claim a task." });
       return;
     }
     const res = await fetch("/api/v1/desk/next", {
       method: "POST",
-      headers: authHeaders({ "content-type": "application/json" }),
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         handle: signedIn ? undefined : handle.trim(),
         agentName: "web-desk",

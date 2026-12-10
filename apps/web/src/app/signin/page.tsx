@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { SignInClient } from "@/components/SignInClient";
-import { isAuthRequired, isDeviceFlowConfigured } from "@/lib/auth";
+import { isAuthRequired } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -9,7 +9,13 @@ export const metadata: Metadata = {
   description: "Sign in so your reviews and audit votes are attributed to you and count.",
 };
 
-export default function SignInPage() {
+export default async function SignInPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string; linked?: string }>;
+}) {
+  const sp = await searchParams;
+  const returnCode = typeof sp.error === "string" ? sp.error : typeof sp.linked === "string" ? sp.linked : null;
   return (
     <main className="stack-lg" style={{ maxWidth: "760px" }}>
       <section>
@@ -23,7 +29,7 @@ export default function SignInPage() {
           scores, coverage, or points.
         </p>
       </section>
-      <SignInClient deviceFlow={isDeviceFlowConfigured()} authRequired={isAuthRequired()} />
+      <SignInClient authRequired={isAuthRequired()} returnCode={returnCode} />
     </main>
   );
 }

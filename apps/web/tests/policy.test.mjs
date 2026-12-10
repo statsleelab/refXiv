@@ -717,25 +717,86 @@ describe("desk, submission, audits and points (end to end on the data layer)", (
     assert.equal(claimed.totalPoints, 0);
   });
 
-  test("uploads fill in missing full text but must be the same paper and never overwrite", async () => {
+  test("a contributor's upload is held until the operator approves it; changing the text re-checks reviews", async () => {
     const bare = { ...(await store.getPaperByIdOrCanonical(canonicalId)), id: "paper-bare", canonicalId: "biorxiv:10.64898/2026.12.01.000001", parsedPacketKey: null, fullTextSource: null, fullTextChars: 0, blindPacketKey: null,
       abstract: "We present a fine-mapping method that models genetic effects across the phenotype distribution and evaluate it in simulations and biobank data." };
     await store.insertPaperWithDetails(bare, [], []);
     assert.equal((await db.getManuscriptDocument(bare.canonicalId)).status, "no_full_text");
-    const noText = await db.submitStructuredReview(review({ paperId: bare.canonicalId }), await ctx("rev-one"));
+    // A typed ORCID iD is ignored: this account never linked one.
+    const noText = await db.submitStructuredReview(review({ paperId: bare.canonicalId, authorOrcid: "0000-0002-1825-0097" }), await ctx("rev-one"));
     assert.equal(noText.review.evidenceLevel, "no_full_text");
     assert.equal(noText.counted, false);
+    assert.equal(noText.review.authorOrcid, null);
+    assert.equal(noText.receipt.payload.authorOrcid, null);
 
-    const wrong = await db.saveUploadedManuscript({ paperId: bare.id, bytes: new TextEncoder().encode("An unrelated document. " + FILLER.repeat(3)), contentType: "text/plain", uploaderHandle: "rev-one" });
+    // Without a task, one review per account per paper.
+    const again = await db.submitStructuredReview(review({ paperId: bare.canonicalId }), await ctx("rev-one"));
+    assert.equal(again.status, 409);
+    assert.equal(again.error, "duplicate_review");
+
+    const enc = (t) => new TextEncoder().encode(t);
+    const wrong = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc("An unrelated document. " + FILLER.repeat(3)), contentType: "text/plain", uploaderHandle: "rev-one" });
     assert.equal(wrong.error, "manuscript_mismatch");
 
-    const right = await db.saveUploadedManuscript({ paperId: bare.id, bytes: new TextEncoder().encode(`${bare.abstract}\n\nIntroduction\n${FILLER.repeat(3)}`), contentType: "text/plain", uploaderHandle: "rev-one" });
-    assert.equal(right.ok, true);
-    assert.equal(right.paper.fullTextSource, "upload:rev-one");
-    assert.equal((await db.getManuscriptDocument(bare.canonicalId)).status, "ok");
+    const withQuotes = `${bare.abstract}\n\nIntroduction\n${Q1}\n\n${Q2}\n\n${FILLER.repeat(3)}`;
+    const held = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc(withQuotes), contentType: "text/plain", uploaderHandle: "rev-one" });
+    assert.equal(held.ok, true);
+    assert.equal(held.pending, true);
+    // Held means held: nothing is served and nothing is verified against it.
+    assert.equal((await db.getManuscriptDocument(bare.canonicalId)).status, "no_full_text");
+    assert.equal((await store.getPaperByIdOrCanonical(bare.id)).parsedPacketKey, null);
+    const second = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc(withQuotes), contentType: "text/plain", uploaderHandle: "rev-two" });
+    assert.equal(second.error, "upload_pending");
 
-    const again = await db.saveUploadedManuscript({ paperId: bare.id, bytes: new TextEncoder().encode("x"), contentType: "text/plain", uploaderHandle: "rev-two" });
-    assert.equal(again.error, "full_text_exists");
+    const queue = await db.listManuscriptUploads("pending");
+    assert.deepEqual(queue.map((u) => [u.id, u.uploaderHandle, u.paper.canonicalId]), [[held.uploadId, "rev-one", bare.canonicalId]]);
+    assert.match((await db.getManuscriptUploadForOperator(held.uploadId)).text, /mildly liberal tendency/);
+
+    const approved = await db.decideManuscriptUpload({ uploadId: held.uploadId, decision: "approve" });
+    assert.equal(approved.status, "approved");
+    assert.equal(approved.paper.fullTextSource, "upload:rev-one");
+    assert.equal((await db.getManuscriptDocument(bare.canonicalId)).status, "ok");
+    // The review written before the text existed is checked now, and counts.
+    assert.deepEqual(approved.recheck.nowVerified, [noText.review.id]);
+    const afterApprove = (await store.getReviewsByPaper(bare.id)).find((r) => r.id === noText.review.id);
+    assert.equal(afterApprove.evidenceLevel, "full_text_verified");
+    assert.equal(scoring.isCountedReview(afterApprove), true);
+    assert.equal((await db.decideManuscriptUpload({ uploadId: held.uploadId, decision: "reject" })).error, "already_decided");
+
+    const late = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc(withQuotes), contentType: "text/plain", uploaderHandle: "rev-two" });
+    assert.equal(late.error, "full_text_exists");
+
+    // The operator replaces the text with one that lacks the quoted passages: the review stops counting.
+    const replaced = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc(`${bare.abstract}\n\nIntroduction\n${FILLER.repeat(3)}`), contentType: "text/plain", uploaderHandle: "operator", operator: true });
+    assert.equal(replaced.pending, false);
+    assert.equal(replaced.paper.fullTextSource, "upload:operator");
+    assert.deepEqual(replaced.recheck.noLongerVerified, [noText.review.id]);
+    const afterReplace = (await store.getReviewsByPaper(bare.id)).find((r) => r.id === noText.review.id);
+    assert.equal(afterReplace.evidenceLevel, "abstract_only");
+    assert.equal(afterReplace.findings.some((f) => f.quoteVerified), false);
+    assert.match(afterReplace.admissionNotes, /Re-checked/);
+
+    const removed = await db.removeManuscript(bare.id);
+    assert.equal(removed.ok, true);
+    assert.equal((await db.getManuscriptDocument(bare.canonicalId)).status, "no_full_text");
+    assert.equal((await store.getReviewsByPaper(bare.id)).find((r) => r.id === noText.review.id).evidenceLevel, "no_full_text");
+
+    // A rejected upload never becomes the text, and frees the paper for another upload.
+    const retry = await db.saveUploadedManuscript({ paperId: bare.id, bytes: enc(withQuotes), contentType: "text/plain", uploaderHandle: "rev-two" });
+    assert.equal((await db.decideManuscriptUpload({ uploadId: retry.uploadId, decision: "reject", note: "not the posted version" })).status, "rejected");
+    assert.equal((await db.getManuscriptDocument(bare.canonicalId)).status, "no_full_text");
+    assert.equal((await db.listManuscriptUploads("pending")).length, 0);
+
+    // Removing the text of a paper also reopens tasks that were covered only by reviews of it.
+    assert.equal((await store.getTaskByIdOrSlug(taskStats.slug)).status, "covered");
+
+    // An author response starts unconfirmed; only the operator's confirmation changes that.
+    const reb = await db.recordAuthorRebuttal({ paperId: bare.id, authorName: "A. Author", authorHandle: "rev-two", responseMd: "We will add the missing simulation." });
+    assert.equal(reb.authorshipConfirmed, false);
+    assert.equal(await store.setRebuttalAuthorship(reb.id, true), true);
+    assert.equal((await store.getRebuttalsByPaper(bare.id))[0].authorshipConfirmed, true);
+    assert.equal(await store.deleteRebuttal(reb.id), true);
+    assert.equal(await store.deleteRebuttal(reb.id), false);
 
     // The desk never auto-assigns a task whose paper has no full text; naming it works, with a warning.
     const untexted = { ...bare, id: "paper-notext", canonicalId: "biorxiv:10.64898/2026.12.01.000002" };
@@ -751,6 +812,170 @@ describe("desk, submission, audits and points (end to end on the data layer)", (
     const named = await db.claimTaskFromDesk({ ...who, agentName: "a", modelId: "m", paperId: untexted.canonicalId });
     assert.equal(named.paper.canonicalId, untexted.canonicalId);
     assert.match(named.warning, /cannot count yet/);
+  });
+});
+
+describe("sessions, expiry, ORCID and independence", () => {
+  const rawDb = (sql, ...args) => {
+    const { DatabaseSync } = require("node:sqlite");
+    const conn = new DatabaseSync(path.join(tmpDir, "refxiv.db"));
+    try {
+      conn.prepare(sql).run(...args);
+    } finally {
+      conn.close();
+    }
+  };
+  const cookieReq = (token, method, extra = {}) => ({ ...headers({ cookie: `theme=dark; refxiv_session=${token}`, ...extra }), method });
+
+  test("tokens expire: 90 days for API tokens, 30 for browser sessions, and old undated tokens lapse", async () => {
+    const days = (iso) => (new Date(iso).getTime() - Date.now()) / 86_400_000;
+    const api = await auth.issueApiToken("exp-user", "invite");
+    const session = await auth.issueApiToken("exp-user", "github-web", { browserSession: true });
+    assert.ok(Math.abs(days((await auth.authenticateRequest(bearer(api))).expiresAt) - 90) < 0.01);
+    assert.ok(Math.abs(days((await auth.authenticateRequest(bearer(session))).expiresAt) - 30) < 0.01);
+
+    rawDb("UPDATE api_tokens SET expires_at = ? WHERE token_hash = ?", new Date(Date.now() - 1000).toISOString(), auth.hashSecret(api));
+    assert.equal(await auth.authenticateRequest(bearer(api)), null);
+
+    // A token from before expiry dates existed lapses 90 days after it was made.
+    rawDb("UPDATE api_tokens SET expires_at = NULL, created_at = ? WHERE token_hash = ?", new Date(Date.now() - 91 * 86_400_000).toISOString(), auth.hashSecret(session));
+    assert.equal(await auth.authenticateRequest(bearer(session)), null);
+    rawDb("UPDATE api_tokens SET created_at = ? WHERE token_hash = ?", new Date(Date.now() - 10 * 86_400_000).toISOString(), auth.hashSecret(session));
+    assert.equal((await auth.authenticateRequest(bearer(session))).handle, "exp-user");
+  });
+
+  test("a session cookie authenticates reads, and writes only from the site's own pages", async () => {
+    const token = await auth.issueApiToken("cookie-user", "github-web", { browserSession: true });
+    const read = await auth.authenticateRequest(cookieReq(token, "GET"));
+    assert.equal(read.handle, "cookie-user");
+    assert.equal(read.via, "cookie");
+
+    // Another site can make the browser send the cookie; such a write is anonymous.
+    assert.equal(await auth.authenticateRequest(cookieReq(token, "POST")), null);
+    assert.equal(await auth.authenticateRequest(cookieReq(token, "POST", { "sec-fetch-site": "cross-site" })), null);
+    assert.equal(await auth.authenticateRequest(cookieReq(token, "POST", { "sec-fetch-site": "same-site" })), null);
+    assert.equal(await auth.authenticateRequest(cookieReq(token, "DELETE", { origin: "https://evil.example", host: "refxiv.org" })), null);
+
+    assert.equal((await auth.authenticateRequest(cookieReq(token, "POST", { "sec-fetch-site": "same-origin" }))).handle, "cookie-user");
+    assert.equal((await auth.authenticateRequest(cookieReq(token, "PUT", { origin: "https://refxiv.org", host: "refxiv.org" }))).handle, "cookie-user");
+
+    // An Authorization header is authoritative; a bad one is not rescued by a good cookie.
+    assert.equal(await auth.authenticateRequest(cookieReq(token, "GET", { authorization: "Bearer rxv_not-a-real-token" })), null);
+
+    const opts = auth.sessionCookieOptions(60);
+    assert.equal(opts.httpOnly, true);
+    assert.equal(opts.sameSite, "lax");
+  });
+
+  test("after sign-in the browser is only ever sent to a path on this site", () => {
+    assert.equal(auth.safeNextPath("/paper/arxiv:2612.00001?task=x"), "/paper/arxiv:2612.00001?task=x");
+    for (const bad of [null, "", "https://evil.example", "//evil.example", "/\\evil.example", "/a\r\nSet-Cookie: x=1", "javascript:alert(1)"]) {
+      assert.equal(auth.safeNextPath(bad), "/signin", String(bad));
+    }
+    const state = auth.newOauthState();
+    assert.equal(auth.oauthStateMatches(state, state), true);
+    assert.equal(auth.oauthStateMatches(state, auth.newOauthState()), false);
+    assert.equal(auth.oauthStateMatches(null, null), false);
+    assert.equal(auth.oauthStateMatches("", ""), false);
+  });
+
+  test("GitHub browser sign-in: needs the client secret, binds the session to the GitHub login, keeps no GitHub token", async () => {
+    assert.equal(auth.isGithubWebConfigured(), false);
+    assert.equal((await auth.completeGithubWebSignIn("code", "https://refxiv.org/cb", async () => assert.fail("no call when unconfigured"))).ok, false);
+    process.env.GITHUB_CLIENT_ID = "Iv1.webclient";
+    process.env.GITHUB_CLIENT_SECRET = "web-client-secret";
+    try {
+      assert.equal(auth.isGithubWebConfigured(), true);
+      const url = new URL(auth.githubAuthorizeUrl("https://refxiv.org/api/v1/auth/github/callback", "state-123"));
+      assert.equal(url.origin + url.pathname, "https://github.com/login/oauth/authorize");
+      assert.equal(url.searchParams.get("state"), "state-123");
+      assert.equal(url.searchParams.get("client_id"), "Iv1.webclient");
+      assert.equal(url.toString().includes("web-client-secret"), false);
+
+      const gh = async (u, init) => {
+        if (String(u) === "https://github.com/login/oauth/access_token") {
+          const body = JSON.parse(init.body);
+          assert.equal(body.client_secret, "web-client-secret");
+          return body.code === "good-code" ? jsonResponse({ access_token: "gho_websecret" }) : jsonResponse({ error: "bad_verification_code" });
+        }
+        if (String(u) === "https://api.github.com/user") return jsonResponse({ login: "dana-gh" });
+        throw new Error(`unexpected ${u}`);
+      };
+      assert.equal((await auth.completeGithubWebSignIn("stale-code", "https://refxiv.org/cb", gh)).ok, false);
+      const done = await auth.completeGithubWebSignIn("good-code", "https://refxiv.org/cb", gh);
+      assert.equal(done.ok, true);
+      assert.equal(done.handle, "dana-gh");
+      const who = await auth.authenticateRequest(cookieReq(done.token, "GET"));
+      assert.equal(who.handle, "dana-gh");
+      assert.equal(who.method, "github-web");
+      assert.equal(fs.readFileSync(path.join(tmpDir, "refxiv.db")).includes(Buffer.from("gho_websecret")), false);
+    } finally {
+      delete process.env.GITHUB_CLIENT_ID;
+      delete process.env.GITHUB_CLIENT_SECRET;
+    }
+  });
+
+  test("an ORCID iD exists on an account only after a sign-in at orcid.org, and belongs to one account", async () => {
+    await auth.issueApiToken("orcid-one", "invite");
+    await auth.issueApiToken("orcid-two", "invite");
+    assert.equal(auth.isOrcidConfigured(), false);
+    process.env.ORCID_CLIENT_ID = "APP-TEST";
+    process.env.ORCID_CLIENT_SECRET = "orcid-secret";
+    try {
+      const authorize = new URL(auth.orcidAuthorizeUrl("https://refxiv.org/api/v1/auth/orcid/callback", "st"));
+      assert.equal(authorize.origin, "https://orcid.org");
+      assert.equal(authorize.searchParams.get("scope"), "/authenticate");
+      assert.equal(authorize.searchParams.get("state"), "st");
+      const orcid = async (u, init) => {
+        assert.equal(String(u), "https://orcid.org/oauth/token");
+        const code = new URLSearchParams(init.body).get("code");
+        if (code === "good") return jsonResponse({ orcid: "0000-0002-1825-0097", name: "J. Carberry", access_token: "orcid-access" });
+        if (code === "garbled") return jsonResponse({ orcid: "not-an-orcid" });
+        return jsonResponse({ error: "invalid_grant" }, 400);
+      };
+      assert.equal((await auth.completeOrcidLink("orcid-one", "bad", "https://refxiv.org/cb", orcid)).ok, false);
+      assert.equal((await auth.completeOrcidLink("orcid-one", "garbled", "https://refxiv.org/cb", orcid)).ok, false);
+      assert.equal((await store.getUserByHandle("orcid-one")).orcidId, null);
+
+      const linked = await auth.completeOrcidLink("orcid-one", "good", "https://refxiv.org/cb", orcid);
+      assert.deepEqual(linked, { ok: true, orcidId: "0000-0002-1825-0097" });
+      assert.equal((await store.getUserByHandle("orcid-one")).orcidId, "0000-0002-1825-0097");
+      assert.equal(fs.readFileSync(path.join(tmpDir, "refxiv.db")).includes(Buffer.from("orcid-access")), false);
+
+      const taken = await auth.completeOrcidLink("orcid-two", "good", "https://refxiv.org/cb", orcid);
+      assert.equal(taken.ok, false);
+      assert.equal((await store.getUserByHandle("orcid-two")).orcidId, null);
+    } finally {
+      delete process.env.ORCID_CLIENT_ID;
+      delete process.env.ORCID_CLIENT_SECRET;
+    }
+  });
+
+  test("model families come from a fixed list; invented names share one family", () => {
+    const fam = (id) => schema.normalizeModelFamily(id, "autonomous_ai");
+    assert.equal(fam("claude-opus-5-5"), "Claude");
+    assert.equal(fam("gpt-5.2-codex"), "GPT");
+    assert.equal(fam("o3-mini"), "GPT");
+    assert.equal(fam("gemini-3-pro"), "Gemini");
+    assert.equal(fam("meta/llama-4-70b"), "Llama");
+    for (const invented of ["FamA-1", "FamB-1", "FamC-1", "octopus-1", "my-own-model", "protogpt"]) {
+      assert.equal(fam(invented), "Other", invented);
+    }
+    assert.equal(schema.normalizeModelFamily("anything", "human_only"), "Human");
+  });
+
+  test("independence is counted in accounts: one account is one voice whatever models it reports", () => {
+    const r = (handle, modelFamily, authorKind = "autonomous_ai") => ({ authorHandle: handle, modelFamily, authorKind });
+    assert.deepEqual(scoring.countIndependentVoices([r("solo", "Claude"), r("solo", "GPT"), r("Solo", "Gemini")]), { modelFamilies: 1, humans: 0 });
+    assert.deepEqual(scoring.countIndependentVoices([r("a", "Claude"), r("b", "GPT"), r("c", "Gemini")]), { modelFamilies: 3, humans: 0 });
+    // Two accounts running the same single family are one family.
+    assert.deepEqual(scoring.countIndependentVoices([r("a", "Claude"), r("b", "Claude")]), { modelFamilies: 1, humans: 0 });
+    // Each family needs an account of its own, in the best possible pairing.
+    assert.deepEqual(scoring.countIndependentVoices([r("a", "Claude"), r("a", "GPT"), r("b", "Claude")]), { modelFamilies: 2, humans: 0 });
+    assert.deepEqual(scoring.countIndependentVoices([r("a", "Claude"), r("a", "GPT"), r("b", "Claude"), r("b", "GPT"), r("c", "Claude")]), { modelFamilies: 2, humans: 0 });
+    // An account that reviewed as a human is a human voice and nothing more.
+    assert.deepEqual(scoring.countIndependentVoices([r("h", "Human", "human_only"), r("h", "Claude"), r("a", "GPT")]), { modelFamilies: 1, humans: 1 });
+    assert.deepEqual(scoring.countIndependentVoices([]), { modelFamilies: 0, humans: 0 });
   });
 });
 

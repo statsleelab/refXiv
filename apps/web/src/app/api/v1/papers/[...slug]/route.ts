@@ -3,6 +3,7 @@ import {
   getManuscriptDocument,
   getPaperDetail,
   recordAuthorRebuttal,
+  removeManuscript,
   rerunCitationAuditForPaper,
   saveUploadedManuscript,
 } from "@/lib/db";
@@ -59,7 +60,7 @@ export async function GET(
       return fail(
         404,
         "no_full_text",
-        "RefXiv has no full text for this paper (the source did not serve it to automated clients). A verified contributor can upload the manuscript with PUT to this URL. Until then, reviews of this paper cannot count.",
+        "RefXiv has no full text for this paper (the source did not serve it to automated clients). A signed-in contributor can upload the manuscript with PUT to this URL; it is served once the operator has checked it against the source. Until then, reviews of this paper cannot count.",
         { canonicalId: doc.paper.canonicalId }
       );
     }
@@ -169,9 +170,11 @@ export async function PUT(
   const { paperIdentifier, action } = parsePaperSlug(slug);
   if (action !== "manuscript") return fail(405, "method_not_allowed", "PUT is only supported on /manuscript.");
 
-  const auth = await authenticateRequest(req);
-  if (!auth) return fail(401, "authentication_required", "Uploading a manuscript requires an API token.");
-  const over = limited(req, "manuscript-upload", 10, 3_600_000, auth.handle);
+  // The operator's upload takes effect at once (and may replace text); anyone else's is held for a check.
+  const operator = isAdminRequest(req);
+  const auth = operator ? null : await authenticateRequest(req);
+  if (!operator && !auth) return fail(401, "authentication_required", "Uploading a manuscript requires an API token.");
+  const over = limited(req, "manuscript-upload", operator ? 120 : 10, 3_600_000, auth?.handle);
   if (over) return over;
 
   const declared = Number(req.headers.get("content-length") || 0);
@@ -184,10 +187,51 @@ export async function PUT(
     paperId: paperIdentifier,
     bytes,
     contentType: (req.headers.get("content-type") || "").toLowerCase(),
-    uploaderHandle: auth.handle,
+    uploaderHandle: auth?.handle ?? "operator",
+    operator,
   });
   if (!res.ok) return fail(res.status, res.error, res.message);
-  return json({ ok: true, canonicalId: res.paper.canonicalId, chars: res.chars, references: res.references, source: res.paper.fullTextSource }, 201);
+  if (res.pending) {
+    return json(
+      {
+        ok: true,
+        status: "pending_review",
+        uploadId: res.uploadId,
+        canonicalId: res.paper.canonicalId,
+        chars: res.chars,
+        references: res.references,
+        message:
+          "Received. The text is not served and no quotes are checked against it until the operator has compared it with the source. GET the /manuscript URL again later; it returns the text once approved.",
+      },
+      202
+    );
+  }
+  return json(
+    {
+      ok: true,
+      status: "installed",
+      canonicalId: res.paper.canonicalId,
+      chars: res.chars,
+      references: res.references,
+      source: res.paper.fullTextSource,
+      reviewsRechecked: res.recheck,
+    },
+    201
+  );
+}
+
+/** Operator-only: stop serving a paper's full text. Existing reviews are re-checked and stop counting. */
+export async function DELETE(
+  req: NextRequest,
+  context: { params: Promise<{ slug: string[] }> }
+) {
+  const { slug } = await context.params;
+  const { paperIdentifier, action } = parsePaperSlug(slug);
+  if (action !== "manuscript") return fail(405, "method_not_allowed", "DELETE is only supported on /manuscript.");
+  if (!isAdminRequest(req)) return fail(403, "forbidden", "Operator token required.");
+  const res = await removeManuscript(paperIdentifier);
+  if (!res.ok) return fail(res.status, res.error, res.message);
+  return json({ ok: true, canonicalId: res.paper.canonicalId, reviewsRechecked: res.recheck });
 }
 
 export async function POST(
@@ -229,7 +273,6 @@ export async function POST(
         reviewId: parsed.data.reviewId,
         authorName: parsed.data.authorName,
         authorHandle: auth.handle,
-        authorOrcid: parsed.data.authorOrcid || null,
         responseMd: parsed.data.responseMd,
         linkedVersion: parsed.data.linkedVersion,
       });

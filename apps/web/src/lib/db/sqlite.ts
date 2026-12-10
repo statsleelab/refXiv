@@ -206,9 +206,24 @@ function getRawDb(): SqliteDb {
       handle TEXT NOT NULL,
       expires_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS manuscript_uploads (
+      id TEXT PRIMARY KEY,
+      paper_id TEXT NOT NULL,
+      uploader_handle TEXT NOT NULL,
+      blob_key TEXT NOT NULL,
+      chars INTEGER NOT NULL,
+      references_count INTEGER NOT NULL,
+      content_sha256 TEXT NOT NULL,
+      status TEXT NOT NULL,
+      note TEXT,
+      created_at TEXT NOT NULL,
+      decided_at TEXT
+    );
   `);
 
   // Additive migrations for databases created before these columns existed.
+  ensureColumn(db, "api_tokens", "expires_at", "TEXT");
   ensureColumn(db, "papers", "fulltext_source", "TEXT");
   ensureColumn(db, "papers", "fulltext_chars", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "task_leases", "secret_hash", "TEXT");
@@ -217,6 +232,7 @@ function getRawDb(): SqliteDb {
   ensureColumn(db, "reviews", "evidence_level", "TEXT NOT NULL DEFAULT 'abstract_only'");
   ensureColumn(db, "reviews", "quotes_verified", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "human_audits", "auth_status", "TEXT NOT NULL DEFAULT 'unverified'");
+  ensureColumn(db, "author_rebuttals", "authorship_confirmed", "INTEGER NOT NULL DEFAULT 0");
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_reviews_paper ON reviews(paper_id);
     CREATE INDEX IF NOT EXISTS idx_reviews_handle_task ON reviews(author_handle, task_id);
@@ -226,6 +242,37 @@ function getRawDb(): SqliteDb {
 
   dbInstance = db;
   return db;
+}
+
+export interface ManuscriptUploadRecord {
+  id: string;
+  paperId: string;
+  uploaderHandle: string;
+  blobKey: string;
+  chars: number;
+  referencesCount: number;
+  contentSha256: string;
+  status: "pending" | "approved" | "rejected";
+  note: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapManuscriptUpload(row: any): ManuscriptUploadRecord {
+  return {
+    id: row.id,
+    paperId: row.paper_id,
+    uploaderHandle: row.uploader_handle,
+    blobKey: row.blob_key,
+    chars: Number(row.chars),
+    referencesCount: Number(row.references_count),
+    contentSha256: row.content_sha256,
+    status: row.status,
+    note: row.note ?? null,
+    createdAt: row.created_at,
+    decidedAt: row.decided_at ?? null,
+  };
 }
 
 function ensureColumn(db: SqliteDb, table: string, column: string, ddl: string): void {
@@ -600,6 +647,7 @@ function rowToRebuttal(row: Record<string, unknown>): AuthorRebuttal {
     authorName: String(row.author_name),
     authorHandle: row.author_handle ? String(row.author_handle) : null,
     authorOrcid: row.author_orcid ? String(row.author_orcid) : null,
+    authorshipConfirmed: Number(row.authorship_confirmed ?? 0) === 1,
     responseMd: String(row.response_md),
     linkedVersion: row.linked_version ? String(row.linked_version) : null,
     createdAt: String(row.created_at),
@@ -636,28 +684,17 @@ export const sqliteStore = {
     return db.prepare("SELECT * FROM users").all().map(rowToUser);
   },
 
-  async ensureUser(u: Partial<ContributorProfile> & { handle: string }): Promise<void> {
+  /**
+   * Creates the account row on first use. It never records an ORCID iD: a typed iD proves nothing,
+   * so the iD is only set by setVerifiedOrcid after an ORCID sign-in.
+   */
+  async ensureUser(u: { handle: string; displayName?: string | null }): Promise<void> {
     const db = await ensureSqliteSeeded();
-    const existing = db.prepare("SELECT * FROM users WHERE handle = ?").get(u.handle);
-    if (!existing) {
-      db.prepare(
-        "INSERT INTO users (handle, display_name, orcid_id, affiliation, country, lab_slug, trust_tier, verified_academic) VALUES (?,?,?,?,?,?,?,?)"
-      ).run(
-        u.handle,
-        u.displayName || u.handle,
-        u.orcidId || null,
-        u.affiliation || "Community Contributor",
-        u.country || "Global",
-        u.labSlug || null,
-        u.orcidId ? 2 : 1,
-        u.orcidId ? 1 : 0
-      );
-    } else if (u.orcidId && !existing.orcid_id) {
-      db.prepare("UPDATE users SET orcid_id = ?, verified_academic = 1, trust_tier = MAX(trust_tier, 2) WHERE handle = ?").run(
-        u.orcidId,
-        u.handle
-      );
-    }
+    const existing = db.prepare("SELECT handle FROM users WHERE lower(handle) = lower(?)").get(u.handle);
+    if (existing) return;
+    db.prepare(
+      "INSERT INTO users (handle, display_name, orcid_id, affiliation, country, lab_slug, trust_tier, verified_academic) VALUES (?,?,?,?,?,?,?,?)"
+    ).run(u.handle, u.displayName || u.handle, null, "Community Contributor", "Global", null, 1, 0);
   },
 
   async getAllPapers(): Promise<PaperRecord[]> {
@@ -929,23 +966,55 @@ export const sqliteStore = {
 
   // ---- API tokens & SSH enrollment challenges ---------------------------------------------
 
-  async insertApiToken(t: { id: string; handle: string; tokenHash: string; method: string }): Promise<void> {
+  async insertApiToken(t: { id: string; handle: string; tokenHash: string; method: string; expiresAt: string }): Promise<void> {
     const db = await ensureSqliteSeeded();
-    db.prepare("INSERT INTO api_tokens (id, handle, token_hash, method, created_at) VALUES (?,?,?,?,?)").run(
+    db.prepare("INSERT INTO api_tokens (id, handle, token_hash, method, created_at, expires_at) VALUES (?,?,?,?,?,?)").run(
       t.id,
       t.handle,
       t.tokenHash,
       t.method,
-      new Date().toISOString()
+      new Date().toISOString(),
+      t.expiresAt
     );
   },
 
-  async getApiTokenByHash(tokenHash: string): Promise<{ id: string; handle: string; method: string } | null> {
+  async getApiTokenByHash(tokenHash: string): Promise<{ id: string; handle: string; method: string; expiresAt: string } | null> {
     const db = await ensureSqliteSeeded();
     const row = db.prepare("SELECT * FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL").get(tokenHash);
     if (!row) return null;
+    // Tokens issued before expiry existed carry no date; they lapse 90 days after they were made.
+    const expiresAt = row.expires_at
+      ? String(row.expires_at)
+      : new Date(new Date(String(row.created_at)).getTime() + 90 * 86_400_000).toISOString();
+    if (expiresAt < new Date().toISOString()) return null;
     db.prepare("UPDATE api_tokens SET last_used_at = ? WHERE id = ?").run(new Date().toISOString(), row.id);
-    return { id: String(row.id), handle: String(row.handle), method: String(row.method) };
+    return { id: String(row.id), handle: String(row.handle), method: String(row.method), expiresAt };
+  },
+
+  async revokeApiTokenById(id: string): Promise<void> {
+    const db = await ensureSqliteSeeded();
+    db.prepare("UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(new Date().toISOString(), id);
+  },
+
+  async getUserByHandle(handle: string): Promise<ContributorProfile | null> {
+    const db = await ensureSqliteSeeded();
+    const row = db.prepare("SELECT * FROM users WHERE lower(handle) = lower(?) LIMIT 1").get(handle);
+    return row ? rowToUser(row) : null;
+  },
+
+  /**
+   * The only way an ORCID iD reaches an account: the owner signed in at orcid.org and ORCID told us
+   * the iD. One iD belongs to one account.
+   */
+  async setVerifiedOrcid(handle: string, orcidId: string): Promise<{ ok: true } | { ok: false; heldBy: string }> {
+    const db = await ensureSqliteSeeded();
+    const other = db.prepare("SELECT handle FROM users WHERE orcid_id = ? AND lower(handle) != lower(?) LIMIT 1").get(orcidId, handle);
+    if (other) return { ok: false, heldBy: String(other.handle) };
+    db.prepare("UPDATE users SET orcid_id = ?, verified_academic = 1, trust_tier = MAX(trust_tier, 2) WHERE lower(handle) = lower(?)").run(
+      orcidId,
+      handle
+    );
+    return { ok: true };
   },
 
   async revokeApiTokensForHandle(handle: string): Promise<number> {
@@ -1049,6 +1118,80 @@ export const sqliteStore = {
     );
   },
 
+  // ---- manuscript uploads awaiting an operator's decision
+
+  async insertManuscriptUpload(u: ManuscriptUploadRecord): Promise<void> {
+    const db = await ensureSqliteSeeded();
+    db.prepare(
+      "INSERT INTO manuscript_uploads (id, paper_id, uploader_handle, blob_key, chars, references_count, content_sha256, status, note, created_at, decided_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+    ).run(u.id, u.paperId, u.uploaderHandle, u.blobKey, u.chars, u.referencesCount, u.contentSha256, u.status, u.note, u.createdAt, u.decidedAt);
+  },
+
+  async getManuscriptUpload(id: string): Promise<ManuscriptUploadRecord | null> {
+    const db = await ensureSqliteSeeded();
+    const row = db.prepare("SELECT * FROM manuscript_uploads WHERE id = ?").get(id);
+    return row ? mapManuscriptUpload(row) : null;
+  },
+
+  async listManuscriptUploads(status: ManuscriptUploadRecord["status"] | "all"): Promise<ManuscriptUploadRecord[]> {
+    const db = await ensureSqliteSeeded();
+    const rows =
+      status === "all"
+        ? db.prepare("SELECT * FROM manuscript_uploads ORDER BY created_at DESC LIMIT 200").all()
+        : db.prepare("SELECT * FROM manuscript_uploads WHERE status = ? ORDER BY created_at ASC LIMIT 200").all(status);
+    return rows.map(mapManuscriptUpload);
+  },
+
+  async getPendingManuscriptUpload(paperId: string): Promise<ManuscriptUploadRecord | null> {
+    const db = await ensureSqliteSeeded();
+    const row = db.prepare("SELECT * FROM manuscript_uploads WHERE paper_id = ? AND status = 'pending' LIMIT 1").get(paperId);
+    return row ? mapManuscriptUpload(row) : null;
+  },
+
+  async decideManuscriptUpload(id: string, status: "approved" | "rejected", note: string | null): Promise<void> {
+    const db = await ensureSqliteSeeded();
+    db.prepare("UPDATE manuscript_uploads SET status = ?, note = ?, decided_at = ? WHERE id = ?").run(
+      status,
+      note,
+      new Date().toISOString(),
+      id
+    );
+  },
+
+  /** Records the outcome of re-checking a review's quotes after the paper's stored text changed. */
+  async updateReviewEvidence(
+    reviewId: string,
+    findings: ReviewRecord["findings"],
+    evidenceLevel: ReviewRecord["evidenceLevel"],
+    quotesVerified: number,
+    admissionNotes: string
+  ): Promise<void> {
+    const db = await ensureSqliteSeeded();
+    db.prepare("UPDATE reviews SET findings_json = ?, evidence_level = ?, quotes_verified = ?, admission_notes = ? WHERE id = ?").run(
+      JSON.stringify(findings),
+      evidenceLevel,
+      quotesVerified,
+      admissionNotes,
+      reviewId
+    );
+  },
+
+  /** A task is "covered" exactly while a counted review of it exists. */
+  async syncTaskCoverage(paperId: string): Promise<void> {
+    const db = await ensureSqliteSeeded();
+    const tasks = db.prepare("SELECT id, status FROM review_tasks WHERE paper_id = ?").all(paperId);
+    for (const t of tasks) {
+      const n = Number(
+        db.prepare("SELECT COUNT(*) AS c FROM reviews WHERE task_id = ? AND admission_status = 'admitted' AND auth_status = 'verified' AND evidence_level = 'full_text_verified' AND verdict != 'unable_to_verify'").get(t.id)?.c ?? 0
+      );
+      if (n > 0 && t.status !== "covered") {
+        db.prepare("UPDATE review_tasks SET status = 'covered' WHERE id = ?").run(t.id);
+      } else if (n === 0 && t.status === "covered") {
+        db.prepare("UPDATE review_tasks SET status = 'open' WHERE id = ?").run(t.id);
+      }
+    }
+  },
+
   async withdrawReview(reviewId: string, note: string): Promise<void> {
     const db = await ensureSqliteSeeded();
     const row = db.prepare("SELECT task_id FROM reviews WHERE id = ?").get(reviewId);
@@ -1138,6 +1281,17 @@ export const sqliteStore = {
       reb.linkedVersion,
       reb.createdAt
     );
+  },
+
+  async setRebuttalAuthorship(id: string, confirmed: boolean): Promise<boolean> {
+    const db = await ensureSqliteSeeded();
+    const res = db.prepare("UPDATE author_rebuttals SET authorship_confirmed = ? WHERE id = ?").run(confirmed ? 1 : 0, id);
+    return Number(res.changes) > 0;
+  },
+
+  async deleteRebuttal(id: string): Promise<boolean> {
+    const db = await ensureSqliteSeeded();
+    return Number(db.prepare("DELETE FROM author_rebuttals WHERE id = ?").run(id).changes) > 0;
   },
 
   async getArchiveBatches(): Promise<ArchiveBatch[]> {

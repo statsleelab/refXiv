@@ -2242,6 +2242,7 @@ export function buildInitialSeedBundle(): SeedBundle {
       authorName: "D. Lee (Corresponding Author)",
       authorHandle: "statsleelab",
       authorOrcid: "0000-0002-4182-1940",
+      authorshipConfirmed: false,
       responseMd:
         "We thank Dr. Rostova for deriving the explicit cross-population allele-frequency shift term $(p_j^{(a)} - p_j^{(b)})^2$ and Reviewer #3 for highlighting the 90:10 mixture overlap. In our upcoming v2 revision, we will (1) bound the MAF-divergence residual in Section 2.1, (2) qualify the Abstract to focus on balanced admixture cohorts, and (3) add a lightweight synthetic chr22 CI smoke dataset.",
       linkedVersion: "v2-planned",

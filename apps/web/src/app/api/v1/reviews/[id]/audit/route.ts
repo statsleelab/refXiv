@@ -27,7 +27,6 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
       findingIndex: parsed.data.findingIndex,
       auth,
       auditorHandle: parsed.data.auditorHandle,
-      auditorOrcid: parsed.data.auditorOrcid || null,
       vote: parsed.data.vote,
       evidenceNote: parsed.data.evidenceNote || null,
     });
