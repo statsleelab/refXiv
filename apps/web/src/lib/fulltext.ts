@@ -659,6 +659,8 @@ export function renderManuscriptDocument(params: {
   source: string;
   text: string;
   references: string[];
+  /** One line saying under which licence, or on what terms, this text is being shown. */
+  licenseNote?: string;
 }): string {
   const refs =
     params.references.length > 0
@@ -669,6 +671,7 @@ export function renderManuscriptDocument(params: {
     "",
     `- Canonical Paper ID: ${params.canonicalId}`,
     `- Extracted from: ${params.source}`,
+    ...(params.licenseNote ? [`- Licence: ${params.licenseNote}`] : []),
     "- Author names, affiliations, acknowledgements and funding were removed on a best-effort basis.",
     "- Figures are not included, and tables that the source provides only as images may be missing or",
     "  roughly laid out. If a check needed something that is not in this text, say so in the review.",

@@ -81,9 +81,16 @@ function bearerToken(req: HeaderSource): string | null {
   return m ? m[1] : null;
 }
 
-/** REFXIV_REQUIRE_AUTH=true turns "unverified" writes into hard 401s (recommended for any public deployment). */
+/**
+ * When auth is required, "unverified" writes are refused with 401 instead of being stored as notes.
+ * A production server requires it unless REFXIV_REQUIRE_AUTH=false says otherwise; elsewhere it is
+ * off unless REFXIV_REQUIRE_AUTH=true.
+ */
 export function isAuthRequired(): boolean {
-  return process.env.REFXIV_REQUIRE_AUTH === "true" || process.env.REFXIV_REQUIRE_AUTH === "1";
+  const v = (process.env.REFXIV_REQUIRE_AUTH || "").toLowerCase();
+  if (v === "true" || v === "1") return true;
+  if (v === "false" || v === "0") return false;
+  return process.env.NODE_ENV === "production";
 }
 
 export function isAdminRequest(req: HeaderSource): boolean {

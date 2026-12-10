@@ -1,44 +1,63 @@
-import { runArchiveBatchCommit } from "@/lib/db";
-import { sqliteStore } from "@/lib/db/sqlite";
 import { isAdminRequest } from "@/lib/auth";
-import { NextResponse, type NextRequest } from "next/server";
+import { getArchiveBatchFiles, recordArchiveMirror, runArchiveBatchCommit } from "@/lib/db";
+import { sqliteStore } from "@/lib/db/sqlite";
+import { fail, json } from "@/lib/http";
+import type { NextRequest } from "next/server";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
-  const [batches, reviews] = await Promise.all([
-    sqliteStore.getArchiveBatches(),
-    sqliteStore.getAllReviews(),
-  ]);
-  const unbatched = reviews.filter(
-    (r) => !r.githubArchiveCommit && r.admissionStatus === "admitted" && r.authStatus === "verified"
-  );
-  return NextResponse.json(
+/**
+ * Public: the sealed batches and how many reviews wait for the next one.
+ * `?batch=<n>` (operator only) returns that batch's files, for pushing to the public mirror.
+ */
+export async function GET(req: NextRequest) {
+  const wanted = req.nextUrl.searchParams.get("batch");
+  if (wanted !== null) {
+    if (!isAdminRequest(req)) return fail(403, "forbidden", "Operator token required.");
+    const res = await getArchiveBatchFiles(Number(wanted));
+    if (!res) return fail(404, "batch_not_found", "No such batch.");
+    return json({ ok: true, ...res });
+  }
+  const [batches, reviews] = await Promise.all([sqliteStore.getArchiveBatches(), sqliteStore.getAllReviews()]);
+  const unbatched = reviews.filter((r) => !r.githubArchiveCommit && r.admissionStatus === "admitted" && r.authStatus === "verified");
+  return json(
     {
       archiveBatches: batches,
       pendingForNextBatch: unbatched.length,
-      previewFiles: unbatched.slice(0, 10).map((r) => ({
-        path: `reviews/${r.createdAt.slice(0, 4)}/${r.createdAt.slice(5, 7)}/${r.receiptPayload.paperCanonicalId.replace(/[^a-zA-Z0-9._-]/g, "_")}/${r.id}.json`,
-        coAuthorTrailer: `Co-authored-by: ${r.authorName || r.authorHandle} <${r.authorHandle}@users.noreply.github.com>`,
-        contentSha256: r.receiptPayload.contentSha256,
-      })),
+      unmirroredBatches: batches.filter((b) => !b.commitSha).map((b) => b.batchSeq),
     },
-    { headers: { "access-control-allow-origin": "*" } }
+    200,
+    { "access-control-allow-origin": "*" }
   );
 }
 
-/** Sealing a batch changes ledger state, so it is operator-only (Authorization: Bearer $REFXIV_ADMIN_TOKEN). */
+/**
+ * Operator only (Authorization: Bearer $REFXIV_ADMIN_TOKEN).
+ *   {}                                         seal the waiting reviews into a new batch; returns its files
+ *   {"batchSeq":n,"commitSha":"…","repo":"owner/name"}   record that batch n was pushed in that commit
+ */
 export async function POST(req: NextRequest) {
-  if (!isAdminRequest(req)) {
-    return NextResponse.json({ error: "forbidden", message: "Operator token required." }, { status: 403 });
+  if (!isAdminRequest(req)) return fail(403, "forbidden", "Operator token required.");
+  let body: { batchSeq?: unknown; commitSha?: unknown; repo?: unknown } = {};
+  try {
+    const text = await req.text();
+    if (text.trim()) body = JSON.parse(text);
+  } catch {
+    return fail(400, "invalid_json", "The request body is not valid JSON.");
   }
-  const batch = await runArchiveBatchCommit();
-  if (!batch) {
-    return NextResponse.json({
-      ok: true,
-      message: "All admitted reviews are already committed to the batched archive ledger.",
-      batch: null,
+
+  if (body.batchSeq !== undefined || body.commitSha !== undefined) {
+    const res = await recordArchiveMirror({
+      batchSeq: Number(body.batchSeq),
+      commitSha: String(body.commitSha ?? "").toLowerCase(),
+      repo: String(body.repo ?? ""),
     });
+    if (!res.ok) return fail(res.status, res.error, res.message);
+    return json({ ok: true, batch: res.batch });
   }
-  return NextResponse.json({ ok: true, batch }, { status: 201 });
+
+  const batch = await runArchiveBatchCommit();
+  if (!batch) return json({ ok: true, message: "No reviews are waiting to be sealed.", batch: null });
+  const withFiles = await getArchiveBatchFiles(batch.batchSeq);
+  return json({ ok: true, batch, files: withFiles?.files ?? [] }, 201);
 }

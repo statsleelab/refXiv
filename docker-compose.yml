@@ -1,16 +1,21 @@
+# One container, one volume. Put a TLS-terminating reverse proxy (Caddy, nginx, a CDN) in front of
+# port 3000 and set REFXIV_TRUST_PROXY=true so rate limits are per client address.
 services:
   web:
     build:
       context: ./apps/web
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}
+    restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - NODE_ENV=production
       - NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}
-      - REFXIV_WORKER_URL=http://worker:8081
+      - REFXIV_DATA_DIR=/data
       - REFXIV_ADMIN_TOKEN=${REFXIV_ADMIN_TOKEN:-}
-      - REFXIV_REQUIRE_AUTH=${REFXIV_REQUIRE_AUTH:-false}
+      - REFXIV_REQUIRE_AUTH=${REFXIV_REQUIRE_AUTH:-}
       - REFXIV_TRUST_PROXY=${REFXIV_TRUST_PROXY:-false}
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:-}
@@ -19,22 +24,13 @@ services:
       - ORCID_BASE_URL=${ORCID_BASE_URL:-}
       - REFXIV_TOKEN_TTL_DAYS=${REFXIV_TOKEN_TTL_DAYS:-}
       - REFXIV_SESSION_TTL_DAYS=${REFXIV_SESSION_TTL_DAYS:-}
-      - SUPABASE_URL=${SUPABASE_URL:-}
-      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - REFXIV_INSECURE_COOKIES=${REFXIV_INSECURE_COOKIES:-}
+      - REFXIV_CERT_PRIVATE_KEY_PEM=${REFXIV_CERT_PRIVATE_KEY_PEM:-}
+      - REFXIV_CERT_RETIRED_PUBLIC_KEYS_PEM=${REFXIV_CERT_RETIRED_PUBLIC_KEYS_PEM:-}
+      - REFXIV_FULLTEXT=${REFXIV_FULLTEXT:-}
+      - OPENALEX_MAILTO=${OPENALEX_MAILTO:-}
     volumes:
-      - refxiv_data:/app/.refxiv-data
-    depends_on:
-      - worker
-
-  worker:
-    build:
-      context: ./services/worker
-      dockerfile: Dockerfile
-    ports:
-      - "8081:8081"
-    environment:
-      - OPENALEX_MAILTO=${OPENALEX_MAILTO:-ops@refxiv.org}
-      - SEMANTIC_SCHOLAR_API_KEY=${SEMANTIC_SCHOLAR_API_KEY:-}
+      - refxiv_data:/data
 
 volumes:
   refxiv_data:

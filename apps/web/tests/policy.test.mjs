@@ -979,6 +979,276 @@ describe("sessions, expiry, ORCID and independence", () => {
   });
 });
 
+describe("citation matching", () => {
+  test("a title counts as found only when it is in the reference and the years agree", () => {
+    const ref = { rawText: "Vaswani A, Shazeer N, et al. Attention is all you need. Advances in Neural Information Processing Systems, 2017." };
+    assert.equal(ingest.titleOverlap("Attention Is All You Need", ref.rawText), 1);
+    assert.equal(ingest.isConfidentTitleMatch({ title: "Attention Is All You Need", year: 2017 }, ref), true);
+    // Same title, different year: a reprint or an unrelated work under a famous title.
+    assert.equal(ingest.isConfidentTitleMatch({ title: "Attention Is All You Need", year: 2025 }, ref), false);
+    // No year on either side: not enough to call it the same work.
+    assert.equal(ingest.isConfidentTitleMatch({ title: "Attention Is All You Need", year: null }, ref), false);
+    assert.equal(ingest.isConfidentTitleMatch({ title: "Attention Is All You Need", year: 2017 }, { rawText: "Vaswani et al. Attention is all you need." }), false);
+    // A different paper that shares a few words.
+    assert.equal(ingest.isConfidentTitleMatch({ title: "Attention mechanisms in recurrent neural networks", year: 2017 }, ref), false);
+    // Very short titles are never matched by search.
+    assert.equal(ingest.isConfidentTitleMatch({ title: "Deep learning", year: 2015 }, { rawText: "LeCun Y, Bengio Y, Hinton G. Deep learning. Nature 2015." }), false);
+    // Accents and punctuation do not matter.
+    assert.equal(ingest.titleOverlap("Schrödinger's equation: a précis", "Schrodingers equation a precis, 1999"), 1);
+  });
+
+  test("a DOI registered to a different title is a mismatch; a search hit verifies; a miss proves nothing", async () => {
+    const calls = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.includes("api.openalex.org")) {
+        return jsonResponse({
+          results: [
+            { id: "https://openalex.org/W1", doi: "https://doi.org/10.1000/right", title: "Valid error control for rare variant burden tests", is_retracted: false },
+            { id: "https://openalex.org/W2", doi: "https://doi.org/10.1000/wrong", title: "Migration patterns of arctic terns across two hemispheres", is_retracted: false },
+          ],
+        });
+      }
+      if (u.includes("api.crossref.org/works?query.bibliographic")) {
+        if (u.includes("Fine-mapping")) {
+          return jsonResponse({ message: { items: [
+            { DOI: "10.1000/other", title: ["Fine-mapping of something else entirely in mice"], issued: { "date-parts": [[2021]] } },
+            { DOI: "10.1000/found", title: ["Fine-mapping causal variants across the phenotype distribution"], issued: { "date-parts": [[2022, 3]] } },
+          ] } });
+        }
+        return jsonResponse({ message: { items: [{ DOI: "10.1000/unrelated", title: ["A completely unrelated registered work on soil chemistry"], issued: { "date-parts": [[2020]] } }] } });
+      }
+      throw new Error(`unexpected ${u}`);
+    };
+    const { citations, health } = await ingest.verifyPaperCitations("p", [
+      { rawText: "Smith J, Lee K. Valid error control for rare variant burden tests. Biometrika 2020.", doi: "10.1000/right", doiReliable: true },
+      { rawText: "Smith J, Lee K. Valid error control for rare variant burden tests. Biometrika 2020.", doi: "10.1000/wrong", doiReliable: true },
+      { rawText: "Doe A, Roe B. Fine-mapping causal variants across the phenotype distribution. Nat Genet. 2022;54:1-10." },
+      { rawText: "Nobody N. An internal technical report that was never registered anywhere. 2019." },
+      { rawText: "Short ref 2019" },
+    ]);
+    assert.deepEqual(citations.map((c) => c.status), ["verified", "metadata_mismatch", "verified", "unchecked", "unchecked"]);
+    assert.match(citations[1].evidence.note, /registered to a different title/);
+    assert.equal(citations[2].matchedUrl, "https://doi.org/10.1000/found");
+    assert.equal(citations[2].evidence.source, "Crossref title match");
+    assert.match(citations[3].evidence.note, /does not mean it is fabricated/);
+    assert.equal(health.phantom_suspect, 0);
+    assert.equal(health.mismatch, 1);
+    // The reference too short to identify is not searched at all.
+    assert.equal(calls.filter((u) => u.includes("query.bibliographic")).length, 2);
+
+    // A DOI scraped from loose text is not trusted enough to accuse the reference of a mismatch.
+    const loose = await ingest.verifyPaperCitations("p", [
+      { rawText: "Smith J, Lee K. Valid error control for rare variant burden tests. Biometrika 2020.", doi: "10.1000/wrong", doiReliable: false },
+    ]);
+    assert.equal(loose.citations[0].status, "verified");
+  });
+});
+
+describe("licences and who may read the full text", () => {
+  const license = () => require("../src/lib/license.ts");
+
+  test("licences from each source reduce to one id", () => {
+    const L = license();
+    assert.equal(L.normalizeLicense("http://creativecommons.org/licenses/by/4.0/"), "cc-by-4.0");
+    assert.equal(L.normalizeLicense("https://creativecommons.org/licenses/by-nc-nd/4.0"), "cc-by-nc-nd-4.0");
+    assert.equal(L.normalizeLicense("http://creativecommons.org/publicdomain/zero/1.0/"), "cc0-1.0");
+    assert.equal(L.normalizeLicense("http://arxiv.org/licenses/nonexclusive-distrib/1.0/"), "arxiv-nonexclusive");
+    assert.equal(L.normalizeLicense("cc_by_nc_nd"), "cc-by-nc-nd-4.0");
+    assert.equal(L.normalizeLicense("cc_no"), "all-rights-reserved");
+    assert.equal(L.normalizeLicense("cc-by-sa-4.0"), "cc-by-sa-4.0");
+    for (const unknown of [null, "", "https://www.springer.com/tdm", "MIT"]) assert.equal(L.normalizeLicense(unknown), null);
+  });
+
+  test("only a licence that allows redistribution makes the text public", () => {
+    const L = license();
+    for (const open of ["cc-by-4.0", "cc-by-nc-nd-4.0", "cc0-1.0", "public-domain"]) assert.equal(L.fullTextIsPublic({ license: open }), true, open);
+    for (const closed of ["arxiv-nonexclusive", "all-rights-reserved", null, undefined]) assert.equal(L.fullTextIsPublic({ license: closed }), false, String(closed));
+    process.env.REFXIV_FULLTEXT_ACCESS = "open";
+    try {
+      assert.equal(L.fullTextIsPublic({ license: null }), true);
+    } finally {
+      delete process.env.REFXIV_FULLTEXT_ACCESS;
+    }
+    assert.match(L.licenseLabel("cc-by-nc-nd-4.0"), /^CC BY-NC-ND 4\.0$/);
+  });
+
+  test("the operator can record a licence; the manuscript says on what terms it is shown", async () => {
+    const id = "arxiv:2612.00001";
+    assert.equal((await db.setPaperLicense(id, "GPL")).error, "unknown_license");
+    assert.match((await db.getManuscriptDocument(id)).body, /Licence: Licence not known\. Shown to signed-in reviewers/);
+    const set = await db.setPaperLicense(id, "https://creativecommons.org/licenses/by/4.0/");
+    assert.equal(set.paper.license, "cc-by-4.0");
+    assert.match((await db.getManuscriptDocument(id)).body, /Licence: CC BY 4\.0\. Source: https:\/\/arxiv\.org\/abs\/2612\.00001/);
+    assert.equal((await db.setPaperLicense(id, null)).paper.license, null);
+  });
+});
+
+describe("storage, keys and the archive", () => {
+  test("a write that fails half-way stores nothing", async () => {
+    const base = await store.getPaperByIdOrCanonical("arxiv:2612.00001");
+    const paper = { ...base, id: "paper-tx", canonicalId: "arxiv:2612.00777" };
+    const tasks = ingest.decomposeTasksForPaper(paper);
+    const cite = { id: "cit-dup", paperId: "paper-tx", refIndex: 1, rawText: "A ref", parsedTitle: null, parsedAuthors: null, parsedYear: null, parsedDoi: null, parsedArxiv: null, status: "unchecked", matchedWorkId: null, matchedUrl: null, evidence: {} };
+    // The second citation breaks a NOT NULL rule, after the paper row and one citation were written.
+    await assert.rejects(store.insertPaperWithDetails(paper, [cite, { ...cite, id: "cit-bad", rawText: null }], tasks));
+    assert.equal(await store.getPaperByIdOrCanonical("arxiv:2612.00777"), null);
+    assert.equal((await store.getTasksByPaper("paper-tx")).length, 0);
+    // The connection is still usable afterwards.
+    await store.insertPaperWithDetails(paper, [], tasks);
+    assert.equal((await store.getTasksByPaper("paper-tx")).length, tasks.length);
+  });
+
+  test("computed views are reused until something is written", async () => {
+    const a = await db.getBenchmarksData();
+    const b = await db.getBenchmarksData();
+    assert.equal(a, b);
+    await store.ensureUser({ handle: "cache-buster" });
+    const c = await db.getBenchmarksData();
+    assert.notEqual(a, c);
+    // Filtering a cached ranking never reorders or shrinks the cached copy.
+    const all = await db.getAllPapersWithScorecards({ view: "all" });
+    const none = await db.getAllPapersWithScorecards({ view: "all", query: "zzz-no-such-paper" });
+    assert.equal(none.length, 0);
+    assert.equal((await db.getAllPapersWithScorecards({ view: "all" })).length, all.length);
+  });
+
+  test("a database from a newer release is refused, not misread", () => {
+    const { DatabaseSync } = require("node:sqlite");
+    const sqliteMod = require("../src/lib/db/sqlite.ts");
+    const file = path.join(tmpDir, "newer.db");
+    const conn = new DatabaseSync(file);
+    conn.exec(`PRAGMA user_version = ${sqliteMod.SCHEMA_VERSION + 1}`);
+    conn.close();
+    const script = `
+      const fs = require("fs"); const ts = require("typescript");
+      require.extensions[".ts"] = (m, f) => m._compile(ts.transpileModule(fs.readFileSync(f, "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true }, fileName: f }).outputText, f);
+      require("./src/lib/db/sqlite.ts").sqliteStore.dataVersion().then(() => { console.log("OPENED"); }, (e) => { console.log("REFUSED " + e.message); });
+    `;
+    const out = require("node:child_process").execFileSync(process.execPath, ["-e", script], {
+      cwd: path.resolve("."),
+      env: { ...process.env, REFXIV_SQLITE_PATH: file, NODE_NO_WARNINGS: "1" },
+      encoding: "utf8",
+    });
+    assert.match(out, /^REFUSED .*schema version/);
+  });
+
+  test("receipts signed with a retired key still verify, and say so", () => {
+    const payload = { receiptId: "rcpt_x", contentSha256: "ab".repeat(32) };
+    const current = cryptoMod.signReceiptPayload(payload);
+    assert.deepEqual(cryptoMod.verifyReceiptAgainstServerKeys(payload, current), { valid: true, keyFingerprint: cryptoMod.getPublicKeyFingerprint(), keyStatus: "current" });
+
+    const old = crypto.generateKeyPairSync("ed25519");
+    const oldSig = crypto.sign(null, Buffer.from(cryptoMod.canonicalizeJson(payload), "utf8"), old.privateKey).toString("hex");
+    assert.equal(cryptoMod.verifyReceiptAgainstServerKeys(payload, oldSig).valid, false);
+
+    fs.mkdirSync(path.join(tmpDir, "retired-keys"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "retired-keys", "2026-01-01-old.pem"), old.publicKey.export({ type: "spki", format: "pem" }));
+    fs.writeFileSync(path.join(tmpDir, "retired-keys", "junk.pem"), "not a key");
+    cryptoMod.resetKeyCachesForTests();
+    const checked = cryptoMod.verifyReceiptAgainstServerKeys(payload, oldSig);
+    assert.equal(checked.valid, true);
+    assert.equal(checked.keyStatus, "retired");
+    assert.deepEqual(cryptoMod.getRetiredPublicKeys().map((k) => k.fingerprint), [checked.keyFingerprint]);
+    // A signature from a key that was never ours stays invalid.
+    const stranger = crypto.generateKeyPairSync("ed25519");
+    const strangerSig = crypto.sign(null, Buffer.from(cryptoMod.canonicalizeJson(payload), "utf8"), stranger.privateKey).toString("hex");
+    assert.equal(cryptoMod.verifyReceiptAgainstServerKeys(payload, strangerSig).valid, false);
+  });
+
+  test("the key rotation and backup scripts work on a real data directory", () => {
+    const run = (script, args, env) =>
+      require("node:child_process").execFileSync(process.execPath, [path.resolve("scripts", script), ...args], {
+        env: { ...process.env, NODE_NO_WARNINGS: "1", ...env },
+        encoding: "utf8",
+      });
+    // Rotation, in a directory of its own.
+    const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), "refxiv-rotate-"));
+    try {
+      const first = crypto.generateKeyPairSync("ed25519");
+      fs.writeFileSync(path.join(keyDir, "ed25519.pem"), first.privateKey.export({ type: "pkcs8", format: "pem" }));
+      const out = run("rotate-key.mjs", [], { REFXIV_DATA_DIR: keyDir, REFXIV_CERT_PRIVATE_KEY_PEM: "" });
+      assert.match(out, /Retired key [0-9a-f]{16}/);
+      const retired = fs.readdirSync(path.join(keyDir, "retired-keys"));
+      assert.equal(retired.length, 1);
+      const retiredPem = fs.readFileSync(path.join(keyDir, "retired-keys", retired[0]), "utf8");
+      assert.equal(retiredPem, first.publicKey.export({ type: "spki", format: "pem" }));
+      assert.equal(retiredPem.includes("PRIVATE"), false);
+      const nowPub = crypto.createPublicKey(fs.readFileSync(path.join(keyDir, "ed25519.pem"), "utf8")).export({ type: "spki", format: "pem" });
+      assert.notEqual(nowPub, retiredPem);
+    } finally {
+      fs.rmSync(keyDir, { recursive: true, force: true });
+    }
+    // Backup of the live test database while it is open.
+    const dest = fs.mkdtempSync(path.join(os.tmpdir(), "refxiv-backup-"));
+    try {
+      const out = run("backup.mjs", [dest], { REFXIV_DATA_DIR: tmpDir, REFXIV_SQLITE_PATH: "" });
+      const dir = out.trim().split("  ")[0];
+      assert.ok(fs.existsSync(path.join(dir, "refxiv.db")));
+      assert.ok(fs.existsSync(path.join(dir, "blobs", "manuscript", "e2e.json")));
+      assert.ok(fs.existsSync(path.join(dir, "ed25519.pem")));
+      assert.match(out, /\d+ papers, \d+ reviews/);
+    } finally {
+      fs.rmSync(dest, { recursive: true, force: true });
+    }
+  });
+
+  test("a batch is sealed locally and counts as mirrored only with a real commit", async () => {
+    const sealed = await db.runArchiveBatchCommit();
+    assert.ok(sealed.reviewCount > 0);
+    assert.equal(sealed.commitSha, null);
+    assert.equal(await db.runArchiveBatchCommit(), null);
+
+    const { files, batch } = await db.getArchiveBatchFiles(sealed.batchSeq);
+    assert.equal(files.length, sealed.reviewCount + 1);
+    const manifest = JSON.parse(files.at(-1).content);
+    assert.equal(manifest.rootMatchesLeaves, true);
+    assert.equal(cryptoMod.computeMerkleRoot(manifest.reviews.map((r) => r.leaf)), batch.merkleRoot);
+    const first = JSON.parse(files[0].content);
+    assert.match(files[0].path, /^reviews\/\d{4}\/\d{2}\/[A-Za-z0-9._-]+\/rev_[a-z0-9]+\.json$/);
+    assert.equal(cryptoMod.verifyReceiptSignature(first.receipt.payload, first.receipt.signatureEd25519), true);
+    assert.equal(first.receipt.payload.contentSha256, manifest.reviews[0].leaf);
+
+    assert.equal((await db.recordArchiveMirror({ batchSeq: sealed.batchSeq, commitSha: "abc123", repo: "o/r" })).error, "invalid_commit");
+    assert.equal((await db.recordArchiveMirror({ batchSeq: sealed.batchSeq, commitSha: "a".repeat(40), repo: "not a repo" })).error, "invalid_repo");
+    assert.equal((await db.recordArchiveMirror({ batchSeq: 9999, commitSha: "a".repeat(40), repo: "o/r" })).error, "batch_not_found");
+    const done = await db.recordArchiveMirror({ batchSeq: sealed.batchSeq, commitSha: "a".repeat(40), repo: "statsleelab/refXiv" });
+    assert.equal(done.batch.commitSha, "a".repeat(40));
+    assert.equal(done.batch.mirrorRepo, "statsleelab/refXiv");
+  });
+
+  test("coverage says a task has a review; depth says how close it is to its target", async () => {
+    const detail = await db.getPaperDetail("arxiv:2612.00001");
+    const sc = detail.scorecard;
+    const want = detail.tasks.reduce((n, t) => n + t.targetModelsCount, 0);
+    assert.ok(sc.tasksCompleted >= 1);
+    assert.ok(sc.reviewDepthPercent > 0 && sc.reviewDepthPercent < sc.coveragePercent);
+    assert.equal(sc.reviewDepthPercent, Math.round((Math.round((sc.reviewDepthPercent / 100) * want) / want) * 1000) / 10);
+    assert.ok(sc.tasksAtTarget <= sc.tasksCompleted);
+  });
+
+  test("a production server requires sign-in for writes unless told otherwise", () => {
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      delete process.env.REFXIV_REQUIRE_AUTH;
+      process.env.NODE_ENV = "production";
+      assert.equal(auth.isAuthRequired(), true);
+      process.env.REFXIV_REQUIRE_AUTH = "false";
+      assert.equal(auth.isAuthRequired(), false);
+      process.env.NODE_ENV = "development";
+      delete process.env.REFXIV_REQUIRE_AUTH;
+      assert.equal(auth.isAuthRequired(), false);
+      process.env.REFXIV_REQUIRE_AUTH = "true";
+      assert.equal(auth.isAuthRequired(), true);
+    } finally {
+      delete process.env.REFXIV_REQUIRE_AUTH;
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+  });
+});
+
 describe("addresses and input hygiene", () => {
   test("a malformed percent-escape is 'not found', never an exception", async () => {
     const params = require("../src/lib/params.ts");

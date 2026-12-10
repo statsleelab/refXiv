@@ -26,7 +26,36 @@ type SqliteDb = {
   };
 };
 
+/**
+ * Bump when the schema changes. Every change so far is additive (CREATE ... IF NOT EXISTS and
+ * ensureColumn below), so opening an older database upgrades it in place; the number is stored
+ * in the file so that an older release refuses a database a newer one has already upgraded.
+ */
+export const SCHEMA_VERSION = 3;
+
 let dbInstance: SqliteDb | null = null;
+let txDepth = 0;
+
+/**
+ * Runs `fn` as one transaction: either every statement in it is stored or none is. `fn` must be
+ * synchronous, so no other request's statements can slip in between.
+ */
+function tx<T>(db: SqliteDb, fn: () => T): T {
+  if (txDepth > 0) return fn();
+  db.exec("BEGIN IMMEDIATE");
+  txDepth += 1;
+  try {
+    const out = fn();
+    db.exec("COMMIT");
+    return out;
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  } finally {
+    txDepth -= 1;
+  }
+}
+
 let seeded = false;
 let seedPromise: Promise<void> | null = null;
 
@@ -44,8 +73,17 @@ function getRawDb(): SqliteDb {
   const { DatabaseSync } = mod;
   const dbPath = process.env.REFXIV_SQLITE_PATH || path.join(getDataDir(), "refxiv.db");
   const db = new DatabaseSync(dbPath);
+  // A database written by a newer release may hold things this code would misread; stop instead.
+  const found = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+  if (found > SCHEMA_VERSION) {
+    throw new Error(
+      `The database at ${dbPath} has schema version ${found}, but this release understands up to ${SCHEMA_VERSION}. Run the newer release, or restore a backup taken before the upgrade.`
+    );
+  }
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS users (
@@ -233,12 +271,24 @@ function getRawDb(): SqliteDb {
   ensureColumn(db, "reviews", "quotes_verified", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "human_audits", "auth_status", "TEXT NOT NULL DEFAULT 'unverified'");
   ensureColumn(db, "author_rebuttals", "authorship_confirmed", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "papers", "license", "TEXT");
+  ensureColumn(db, "archive_batches", "mirror_repo", "TEXT");
+  ensureColumn(db, "archive_batches", "mirrored_at", "TEXT");
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_reviews_paper ON reviews(paper_id);
     CREATE INDEX IF NOT EXISTS idx_reviews_handle_task ON reviews(author_handle, task_id);
     CREATE INDEX IF NOT EXISTS idx_leases_task ON task_leases(task_id, status);
     CREATE INDEX IF NOT EXISTS idx_audits_review ON human_audits(review_id);
+    CREATE INDEX IF NOT EXISTS idx_reviews_task ON reviews(task_id);
+    CREATE INDEX IF NOT EXISTS idx_citations_paper ON paper_citations(paper_id);
+    CREATE INDEX IF NOT EXISTS idx_tasks_paper ON review_tasks(paper_id);
+    CREATE INDEX IF NOT EXISTS idx_tasks_slug ON review_tasks(slug);
+    CREATE INDEX IF NOT EXISTS idx_leases_handle ON task_leases(handle, status);
+    CREATE INDEX IF NOT EXISTS idx_tokens_handle ON api_tokens(handle);
+    CREATE INDEX IF NOT EXISTS idx_rebuttals_paper ON author_rebuttals(paper_id);
+    CREATE INDEX IF NOT EXISTS idx_uploads_paper ON manuscript_uploads(paper_id, status);
   `);
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 
   dbInstance = db;
   return db;
@@ -484,7 +534,7 @@ export async function ensureSqliteSeeded(): Promise<SqliteDb> {
       "INSERT INTO archive_batches (commit_sha, merkle_root, review_count, contributors_json, created_at) VALUES (?,?,?,?,?)"
     );
     for (const b of bundle.batches) {
-      insertBatch.run(b.commitSha, b.merkleRoot, b.reviewCount, JSON.stringify(b.contributors), b.createdAt);
+      insertBatch.run("", b.merkleRoot, b.reviewCount, JSON.stringify(b.contributors), b.createdAt);
     }
 
         // Synthetic demo rows are treated as verified + grounded so the demo UI has something to show.
@@ -527,6 +577,7 @@ function rowToPaper(row: Record<string, unknown>): PaperRecord {
     parsedPacketKey: row.parsed_packet_key ? String(row.parsed_packet_key) : null,
     fullTextSource: row.fulltext_source ? String(row.fulltext_source) : null,
     fullTextChars: Number(row.fulltext_chars ?? 0),
+    license: row.license ? String(row.license) : null,
     injectionFlags: JSON.parse(String(row.injection_flags_json || "[]")),
     citationHealth: JSON.parse(String(row.citation_health_json || "{}")),
     status: row.status as PaperRecord["status"],
@@ -670,7 +721,10 @@ function rowToUser(row: Record<string, unknown>): ContributorProfile {
 function rowToBatch(row: Record<string, unknown>): ArchiveBatch {
   return {
     batchSeq: Number(row.batch_seq),
-    commitSha: String(row.commit_sha),
+    // Only a real git commit id counts; earlier releases stored a made-up value here.
+    commitSha: row.mirrored_at && /^[0-9a-f]{40}$/.test(String(row.commit_sha)) ? String(row.commit_sha) : null,
+    mirrorRepo: row.mirror_repo ? String(row.mirror_repo) : null,
+    mirroredAt: row.mirrored_at ? String(row.mirrored_at) : null,
     merkleRoot: String(row.merkle_root),
     reviewCount: Number(row.review_count),
     contributors: JSON.parse(String(row.contributors_json || "[]")),
@@ -690,11 +744,13 @@ export const sqliteStore = {
    */
   async ensureUser(u: { handle: string; displayName?: string | null }): Promise<void> {
     const db = await ensureSqliteSeeded();
-    const existing = db.prepare("SELECT handle FROM users WHERE lower(handle) = lower(?)").get(u.handle);
-    if (existing) return;
-    db.prepare(
-      "INSERT INTO users (handle, display_name, orcid_id, affiliation, country, lab_slug, trust_tier, verified_academic) VALUES (?,?,?,?,?,?,?,?)"
-    ).run(u.handle, u.displayName || u.handle, null, "Community Contributor", "Global", null, 1, 0);
+    return tx(db, () => {
+      const existing = db.prepare("SELECT handle FROM users WHERE lower(handle) = lower(?)").get(u.handle);
+      if (existing) return;
+      db.prepare(
+        "INSERT INTO users (handle, display_name, orcid_id, affiliation, country, lab_slug, trust_tier, verified_academic) VALUES (?,?,?,?,?,?,?,?)"
+      ).run(u.handle, u.displayName || u.handle, null, "Community Contributor", "Global", null, 1, 0);
+    });
   },
 
   async getAllPapers(): Promise<PaperRecord[]> {
@@ -718,104 +774,109 @@ export const sqliteStore = {
     tasks: ReviewTask[]
   ): Promise<void> {
     const db = await ensureSqliteSeeded();
-    db.prepare(
-      "INSERT INTO papers (id, canonical_id, source_type, version, title, abstract, authors_json, domains_json, source_url, pdf_url, code_url, blind_packet_key, parsed_packet_key, injection_flags_json, citation_health_json, status, priority_score, published_at, created_at, updated_at, fulltext_source, fulltext_chars) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-    ).run(
-      paper.id,
-      paper.canonicalId,
-      paper.sourceType,
-      paper.version,
-      paper.title,
-      paper.abstract,
-      JSON.stringify(paper.authors),
-      JSON.stringify(paper.domains),
-      paper.sourceUrl,
-      paper.pdfUrl,
-      paper.codeUrl,
-      paper.blindPacketKey,
-      paper.parsedPacketKey,
-      JSON.stringify(paper.injectionFlags),
-      JSON.stringify(paper.citationHealth),
-      paper.status,
-      paper.priorityScore,
-      paper.publishedAt,
-      paper.createdAt,
-      paper.updatedAt,
-      paper.fullTextSource,
-      paper.fullTextChars
-    );
-
-    const insertCit = db.prepare(
-      "INSERT OR REPLACE INTO paper_citations (id, paper_id, ref_index, raw_text, parsed_title, parsed_authors, parsed_year, parsed_doi, parsed_arxiv, status, matched_work_id, matched_url, evidence_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
-    );
-    for (const c of citations) {
-      insertCit.run(
-        c.id,
+    return tx(db, () => {
+      db.prepare(
+        "INSERT INTO papers (id, canonical_id, source_type, version, title, abstract, authors_json, domains_json, source_url, pdf_url, code_url, blind_packet_key, parsed_packet_key, injection_flags_json, citation_health_json, status, priority_score, published_at, created_at, updated_at, fulltext_source, fulltext_chars) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+      ).run(
         paper.id,
-        c.refIndex,
-        c.rawText,
-        c.parsedTitle,
-        c.parsedAuthors,
-        c.parsedYear,
-        c.parsedDoi,
-        c.parsedArxiv,
-        c.status,
-        c.matchedWorkId,
-        c.matchedUrl,
-        JSON.stringify(c.evidence)
+        paper.canonicalId,
+        paper.sourceType,
+        paper.version,
+        paper.title,
+        paper.abstract,
+        JSON.stringify(paper.authors),
+        JSON.stringify(paper.domains),
+        paper.sourceUrl,
+        paper.pdfUrl,
+        paper.codeUrl,
+        paper.blindPacketKey,
+        paper.parsedPacketKey,
+        JSON.stringify(paper.injectionFlags),
+        JSON.stringify(paper.citationHealth),
+        paper.status,
+        paper.priorityScore,
+        paper.publishedAt,
+        paper.createdAt,
+        paper.updatedAt,
+        paper.fullTextSource,
+        paper.fullTextChars
       );
-    }
+      if (paper.license) db.prepare("UPDATE papers SET license = ? WHERE id = ?").run(paper.license, paper.id);
 
-    const insertTask = db.prepare(
-      "INSERT OR IGNORE INTO review_tasks (id, paper_id, slug, task_type, title, objective, acceptance_criteria_json, score_dimensions_json, blind_required, target_models_count, points_base, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
-    );
-    for (const t of tasks) {
-      insertTask.run(
-        t.id,
-        paper.id,
-        t.slug,
-        t.taskType,
-        t.title,
-        t.objective,
-        JSON.stringify(t.acceptanceCriteria),
-        JSON.stringify(t.scoreDimensions),
-        t.blindRequired ? 1 : 0,
-        t.targetModelsCount,
-        t.pointsBase,
-        t.status,
-        t.createdAt
+      const insertCit = db.prepare(
+        "INSERT OR REPLACE INTO paper_citations (id, paper_id, ref_index, raw_text, parsed_title, parsed_authors, parsed_year, parsed_doi, parsed_arxiv, status, matched_work_id, matched_url, evidence_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
       );
-    }
+      for (const c of citations) {
+        insertCit.run(
+          c.id,
+          paper.id,
+          c.refIndex,
+          c.rawText,
+          c.parsedTitle,
+          c.parsedAuthors,
+          c.parsedYear,
+          c.parsedDoi,
+          c.parsedArxiv,
+          c.status,
+          c.matchedWorkId,
+          c.matchedUrl,
+          JSON.stringify(c.evidence)
+        );
+      }
+
+      const insertTask = db.prepare(
+        "INSERT OR IGNORE INTO review_tasks (id, paper_id, slug, task_type, title, objective, acceptance_criteria_json, score_dimensions_json, blind_required, target_models_count, points_base, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+      );
+      for (const t of tasks) {
+        insertTask.run(
+          t.id,
+          paper.id,
+          t.slug,
+          t.taskType,
+          t.title,
+          t.objective,
+          JSON.stringify(t.acceptanceCriteria),
+          JSON.stringify(t.scoreDimensions),
+          t.blindRequired ? 1 : 0,
+          t.targetModelsCount,
+          t.pointsBase,
+          t.status,
+          t.createdAt
+        );
+      }
+    });
   },
 
   async replaceCitations(paperId: string, citations: PaperCitation[], health: CitationHealth): Promise<void> {
     const db = await ensureSqliteSeeded();
-    db.prepare("DELETE FROM paper_citations WHERE paper_id = ?").run(paperId);
-    const insertCit = db.prepare(
-      "INSERT INTO paper_citations (id, paper_id, ref_index, raw_text, parsed_title, parsed_authors, parsed_year, parsed_doi, parsed_arxiv, status, matched_work_id, matched_url, evidence_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
-    );
-    for (const c of citations) {
-      insertCit.run(
-        c.id,
-        paperId,
-        c.refIndex,
-        c.rawText,
-        c.parsedTitle,
-        c.parsedAuthors,
-        c.parsedYear,
-        c.parsedDoi,
-        c.parsedArxiv,
-        c.status,
-        c.matchedWorkId,
-        c.matchedUrl,
-        JSON.stringify(c.evidence)
+    return tx(db, () => {
+      db.prepare("DELETE FROM paper_citations WHERE paper_id = ?").run(paperId);
+      const insertCit = db.prepare(
+        "INSERT INTO paper_citations (id, paper_id, ref_index, raw_text, parsed_title, parsed_authors, parsed_year, parsed_doi, parsed_arxiv, status, matched_work_id, matched_url, evidence_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
       );
-    }
-    db.prepare("UPDATE papers SET citation_health_json = ?, updated_at = ? WHERE id = ?").run(
-      JSON.stringify(health),
-      new Date().toISOString(),
-      paperId
-    );
+      for (const c of citations) {
+        insertCit.run(
+          c.id,
+          paperId,
+          c.refIndex,
+          c.rawText,
+          c.parsedTitle,
+          c.parsedAuthors,
+          c.parsedYear,
+          c.parsedDoi,
+          c.parsedArxiv,
+          c.status,
+          c.matchedWorkId,
+          c.matchedUrl,
+          JSON.stringify(c.evidence)
+        );
+      }
+      db.prepare("UPDATE papers SET citation_health_json = ?, updated_at = ? WHERE id = ?").run(
+        JSON.stringify(health),
+        new Date().toISOString(),
+        paperId
+      );
+    });
   },
 
   async getCitationsByPaper(paperId?: string): Promise<PaperCitation[]> {
@@ -827,6 +888,11 @@ export const sqliteStore = {
         .map(rowToCitation);
     }
     return db.prepare("SELECT * FROM paper_citations").all().map(rowToCitation);
+  },
+
+  async setPaperLicense(paperId: string, license: string | null): Promise<void> {
+    const db = await ensureSqliteSeeded();
+    db.prepare("UPDATE papers SET license = ?, updated_at = ? WHERE id = ?").run(license, new Date().toISOString(), paperId);
   },
 
   async getAllTasks(): Promise<ReviewTask[]> {
@@ -858,16 +924,18 @@ export const sqliteStore = {
     injectionFlags?: PaperRecord["injectionFlags"]
   ): Promise<void> {
     const db = await ensureSqliteSeeded();
-    db.prepare("UPDATE papers SET parsed_packet_key = ?, fulltext_source = ?, fulltext_chars = ?, updated_at = ? WHERE id = ?").run(
-      key,
-      source,
-      chars,
-      new Date().toISOString(),
-      paperId
-    );
-    if (injectionFlags) {
-      db.prepare("UPDATE papers SET injection_flags_json = ? WHERE id = ?").run(JSON.stringify(injectionFlags), paperId);
-    }
+    return tx(db, () => {
+      db.prepare("UPDATE papers SET parsed_packet_key = ?, fulltext_source = ?, fulltext_chars = ?, updated_at = ? WHERE id = ?").run(
+        key,
+        source,
+        chars,
+        new Date().toISOString(),
+        paperId
+      );
+      if (injectionFlags) {
+        db.prepare("UPDATE papers SET injection_flags_json = ? WHERE id = ?").run(JSON.stringify(injectionFlags), paperId);
+      }
+    });
   },
 
   async getAllLeases(): Promise<TaskLease[]> {
@@ -893,42 +961,44 @@ export const sqliteStore = {
    */
   async insertOrReuseLease(lease: TaskLease, secretHash: string): Promise<{ lease: TaskLease; created: boolean }> {
     const db = await ensureSqliteSeeded();
-    const nowIso = new Date().toISOString();
-    db.prepare("UPDATE task_leases SET status = 'expired' WHERE status = 'active' AND expires_at < ?").run(nowIso);
-    const existing = db
-      .prepare(
-        "SELECT * FROM task_leases WHERE task_id = ? AND lower(handle) = lower(?) AND auth_status = ? AND status = 'active' LIMIT 1"
-      )
-      .get(lease.taskId, lease.handle, lease.authStatus);
-    if (existing) {
-      const nextExp = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-      db.prepare("UPDATE task_leases SET beat_at = ?, expires_at = ?, secret_hash = ? WHERE id = ?").run(
-        nowIso,
-        nextExp,
+    return tx(db, () => {
+      const nowIso = new Date().toISOString();
+      db.prepare("UPDATE task_leases SET status = 'expired' WHERE status = 'active' AND expires_at < ?").run(nowIso);
+      const existing = db
+        .prepare(
+          "SELECT * FROM task_leases WHERE task_id = ? AND lower(handle) = lower(?) AND auth_status = ? AND status = 'active' LIMIT 1"
+        )
+        .get(lease.taskId, lease.handle, lease.authStatus);
+      if (existing) {
+        const nextExp = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+        db.prepare("UPDATE task_leases SET beat_at = ?, expires_at = ?, secret_hash = ? WHERE id = ?").run(
+          nowIso,
+          nextExp,
+          secretHash,
+          existing.id
+        );
+        return { lease: rowToLease({ ...existing, beat_at: nowIso, expires_at: nextExp }), created: false };
+      }
+      db.prepare(
+        "INSERT INTO task_leases (id, task_id, handle, agent_name, model_id, model_family, status, note, created_at, beat_at, expires_at, secret_hash, auth_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+      ).run(
+        lease.id,
+        lease.taskId,
+        lease.handle,
+        lease.agentName,
+        lease.modelId,
+        lease.modelFamily,
+        lease.status,
+        lease.note,
+        lease.createdAt,
+        lease.beatAt,
+        lease.expiresAt,
         secretHash,
-        existing.id
+        lease.authStatus
       );
-      return { lease: rowToLease({ ...existing, beat_at: nowIso, expires_at: nextExp }), created: false };
-    }
-    db.prepare(
-      "INSERT INTO task_leases (id, task_id, handle, agent_name, model_id, model_family, status, note, created_at, beat_at, expires_at, secret_hash, auth_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
-    ).run(
-      lease.id,
-      lease.taskId,
-      lease.handle,
-      lease.agentName,
-      lease.modelId,
-      lease.modelFamily,
-      lease.status,
-      lease.note,
-      lease.createdAt,
-      lease.beatAt,
-      lease.expiresAt,
-      secretHash,
-      lease.authStatus
-    );
-    db.prepare("UPDATE review_tasks SET status = 'in_progress' WHERE id = ? AND status = 'open'").run(lease.taskId);
-    return { lease, created: true };
+      db.prepare("UPDATE review_tasks SET status = 'in_progress' WHERE id = ? AND status = 'open'").run(lease.taskId);
+      return { lease, created: true };
+    });
   },
 
   async updateLeaseStatus(leaseId: string, status: TaskLease["status"], note?: string | null): Promise<TaskLease | null> {
@@ -1008,13 +1078,15 @@ export const sqliteStore = {
    */
   async setVerifiedOrcid(handle: string, orcidId: string): Promise<{ ok: true } | { ok: false; heldBy: string }> {
     const db = await ensureSqliteSeeded();
-    const other = db.prepare("SELECT handle FROM users WHERE orcid_id = ? AND lower(handle) != lower(?) LIMIT 1").get(orcidId, handle);
-    if (other) return { ok: false, heldBy: String(other.handle) };
-    db.prepare("UPDATE users SET orcid_id = ?, verified_academic = 1, trust_tier = MAX(trust_tier, 2) WHERE lower(handle) = lower(?)").run(
-      orcidId,
-      handle
-    );
-    return { ok: true };
+    return tx(db, () => {
+      const other = db.prepare("SELECT handle FROM users WHERE orcid_id = ? AND lower(handle) != lower(?) LIMIT 1").get(orcidId, handle);
+      if (other) return { ok: false, heldBy: String(other.handle) };
+      db.prepare("UPDATE users SET orcid_id = ?, verified_academic = 1, trust_tier = MAX(trust_tier, 2) WHERE lower(handle) = lower(?)").run(
+        orcidId,
+        handle
+      );
+      return { ok: true };
+    });
   },
 
   async revokeApiTokensForHandle(handle: string): Promise<number> {
@@ -1034,11 +1106,13 @@ export const sqliteStore = {
   /** Single use: the challenge is deleted whether or not the caller goes on to prove the signature. */
   async consumeAuthChallenge(nonce: string, handle: string): Promise<boolean> {
     const db = await ensureSqliteSeeded();
-    const row = db
-      .prepare("SELECT * FROM auth_challenges WHERE nonce = ? AND lower(handle) = lower(?) AND expires_at >= ?")
-      .get(nonce, handle, new Date().toISOString());
-    db.prepare("DELETE FROM auth_challenges WHERE nonce = ?").run(nonce);
-    return Boolean(row);
+    return tx(db, () => {
+      const row = db
+        .prepare("SELECT * FROM auth_challenges WHERE nonce = ? AND lower(handle) = lower(?) AND expires_at >= ?")
+        .get(nonce, handle, new Date().toISOString());
+      db.prepare("DELETE FROM auth_challenges WHERE nonce = ?").run(nonce);
+      return Boolean(row);
+    });
   },
 
   async getAllReviews(): Promise<ReviewRecord[]> {
@@ -1067,55 +1141,57 @@ export const sqliteStore = {
   /** `counted` = the review counts toward scores and coverage; only then is its task marked covered. */
   async insertReview(r: ReviewRecord, leaseId: string | null | undefined, counted: boolean): Promise<void> {
     const db = await ensureSqliteSeeded();
-    db.prepare(
-      "INSERT INTO reviews (id, paper_id, task_id, author_handle, author_name, author_orcid, author_kind, agent_name, model_id, model_family, skills_used_json, blinding_status, verdict, summary, findings_json, scores_json, artifacts_json, auth_mode, ssh_signature, receipt_id, receipt_payload_json, receipt_sig_ed25519, admission_status, admission_notes, points_awarded, github_archive_commit, created_at, auth_status, evidence_level, quotes_verified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-    ).run(
-      r.id,
-      r.paperId,
-      r.taskId,
-      r.authorHandle,
-      r.authorName,
-      r.authorOrcid,
-      r.authorKind,
-      r.agentName,
-      r.modelId,
-      r.modelFamily,
-      JSON.stringify(r.skillsUsed),
-      r.blindingStatus,
-      r.verdict,
-      r.summary,
-      JSON.stringify(r.findings),
-      JSON.stringify(r.scores),
-      JSON.stringify(r.artifacts),
-      r.authMode,
-      r.sshSignature,
-      r.receiptId,
-      JSON.stringify(r.receiptPayload),
-      r.receiptSigEd25519,
-      r.admissionStatus,
-      r.admissionNotes,
-      r.pointsAwarded,
-      r.githubArchiveCommit,
-      r.createdAt,
-      r.authStatus,
-      r.evidenceLevel,
-      r.quotesVerified
-    );
-
-    if (r.taskId && counted) {
-      db.prepare("UPDATE review_tasks SET status = 'covered' WHERE id = ?").run(r.taskId);
-    }
-    if (leaseId) {
-      db.prepare("UPDATE task_leases SET status = 'submitted' WHERE id = ? AND status = 'active'").run(leaseId);
-    } else if (r.taskId) {
+    return tx(db, () => {
       db.prepare(
-        "UPDATE task_leases SET status = 'submitted' WHERE task_id = ? AND lower(handle) = lower(?) AND auth_status = ? AND status = 'active'"
-      ).run(r.taskId, r.authorHandle, r.authStatus);
-    }
-    db.prepare("UPDATE papers SET updated_at = ?, status = CASE WHEN status = 'queued' THEN 'in_review' ELSE status END WHERE id = ?").run(
-      new Date().toISOString(),
-      r.paperId
-    );
+        "INSERT INTO reviews (id, paper_id, task_id, author_handle, author_name, author_orcid, author_kind, agent_name, model_id, model_family, skills_used_json, blinding_status, verdict, summary, findings_json, scores_json, artifacts_json, auth_mode, ssh_signature, receipt_id, receipt_payload_json, receipt_sig_ed25519, admission_status, admission_notes, points_awarded, github_archive_commit, created_at, auth_status, evidence_level, quotes_verified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+      ).run(
+        r.id,
+        r.paperId,
+        r.taskId,
+        r.authorHandle,
+        r.authorName,
+        r.authorOrcid,
+        r.authorKind,
+        r.agentName,
+        r.modelId,
+        r.modelFamily,
+        JSON.stringify(r.skillsUsed),
+        r.blindingStatus,
+        r.verdict,
+        r.summary,
+        JSON.stringify(r.findings),
+        JSON.stringify(r.scores),
+        JSON.stringify(r.artifacts),
+        r.authMode,
+        r.sshSignature,
+        r.receiptId,
+        JSON.stringify(r.receiptPayload),
+        r.receiptSigEd25519,
+        r.admissionStatus,
+        r.admissionNotes,
+        r.pointsAwarded,
+        r.githubArchiveCommit,
+        r.createdAt,
+        r.authStatus,
+        r.evidenceLevel,
+        r.quotesVerified
+      );
+
+      if (r.taskId && counted) {
+        db.prepare("UPDATE review_tasks SET status = 'covered' WHERE id = ?").run(r.taskId);
+      }
+      if (leaseId) {
+        db.prepare("UPDATE task_leases SET status = 'submitted' WHERE id = ? AND status = 'active'").run(leaseId);
+      } else if (r.taskId) {
+        db.prepare(
+          "UPDATE task_leases SET status = 'submitted' WHERE task_id = ? AND lower(handle) = lower(?) AND auth_status = ? AND status = 'active'"
+        ).run(r.taskId, r.authorHandle, r.authStatus);
+      }
+      db.prepare("UPDATE papers SET updated_at = ?, status = CASE WHEN status = 'queued' THEN 'in_review' ELSE status END WHERE id = ?").run(
+        new Date().toISOString(),
+        r.paperId
+      );
+    });
   },
 
   // ---- manuscript uploads awaiting an operator's decision
@@ -1179,34 +1255,38 @@ export const sqliteStore = {
   /** A task is "covered" exactly while a counted review of it exists. */
   async syncTaskCoverage(paperId: string): Promise<void> {
     const db = await ensureSqliteSeeded();
-    const tasks = db.prepare("SELECT id, status FROM review_tasks WHERE paper_id = ?").all(paperId);
-    for (const t of tasks) {
-      const n = Number(
-        db.prepare("SELECT COUNT(*) AS c FROM reviews WHERE task_id = ? AND admission_status = 'admitted' AND auth_status = 'verified' AND evidence_level = 'full_text_verified' AND verdict != 'unable_to_verify'").get(t.id)?.c ?? 0
-      );
-      if (n > 0 && t.status !== "covered") {
-        db.prepare("UPDATE review_tasks SET status = 'covered' WHERE id = ?").run(t.id);
-      } else if (n === 0 && t.status === "covered") {
-        db.prepare("UPDATE review_tasks SET status = 'open' WHERE id = ?").run(t.id);
+    return tx(db, () => {
+      const tasks = db.prepare("SELECT id, status FROM review_tasks WHERE paper_id = ?").all(paperId);
+      for (const t of tasks) {
+        const n = Number(
+          db.prepare("SELECT COUNT(*) AS c FROM reviews WHERE task_id = ? AND admission_status = 'admitted' AND auth_status = 'verified' AND evidence_level = 'full_text_verified' AND verdict != 'unable_to_verify'").get(t.id)?.c ?? 0
+        );
+        if (n > 0 && t.status !== "covered") {
+          db.prepare("UPDATE review_tasks SET status = 'covered' WHERE id = ?").run(t.id);
+        } else if (n === 0 && t.status === "covered") {
+          db.prepare("UPDATE review_tasks SET status = 'open' WHERE id = ?").run(t.id);
+        }
       }
-    }
+    });
   },
 
   async withdrawReview(reviewId: string, note: string): Promise<void> {
     const db = await ensureSqliteSeeded();
-    const row = db.prepare("SELECT task_id FROM reviews WHERE id = ?").get(reviewId);
-    db.prepare("UPDATE reviews SET admission_status = 'withdrawn', admission_notes = ? WHERE id = ?").run(note, reviewId);
-    // The task is only "covered" while some counted review of it remains.
-    if (row?.task_id) {
-      const left = db
-        .prepare(
-          "SELECT COUNT(*) AS c FROM reviews WHERE task_id = ? AND admission_status = 'admitted' AND auth_status = 'verified' AND evidence_level = 'full_text_verified' AND verdict != 'unable_to_verify'"
-        )
-        .get(row.task_id);
-      if (Number(left?.c ?? 0) === 0) {
-        db.prepare("UPDATE review_tasks SET status = 'open' WHERE id = ? AND status = 'covered'").run(row.task_id);
+    return tx(db, () => {
+      const row = db.prepare("SELECT task_id FROM reviews WHERE id = ?").get(reviewId);
+      db.prepare("UPDATE reviews SET admission_status = 'withdrawn', admission_notes = ? WHERE id = ?").run(note, reviewId);
+      // The task is only "covered" while some counted review of it remains.
+      if (row?.task_id) {
+        const left = db
+          .prepare(
+            "SELECT COUNT(*) AS c FROM reviews WHERE task_id = ? AND admission_status = 'admitted' AND auth_status = 'verified' AND evidence_level = 'full_text_verified' AND verdict != 'unable_to_verify'"
+          )
+          .get(row.task_id);
+        if (Number(left?.c ?? 0) === 0) {
+          db.prepare("UPDATE review_tasks SET status = 'open' WHERE id = ? AND status = 'covered'").run(row.task_id);
+        }
       }
-    }
+    });
   },
 
   /** One review per (handle, auth tier, task): resubmitting the same task is refused instead of stacking votes. */
@@ -1220,6 +1300,39 @@ export const sqliteStore = {
     return row ? rowToReview(row) : null;
   },
 
+  /** Changes whenever anything is written through this connection; used to key computed views. */
+  async dataVersion(): Promise<number> {
+    const db = await ensureSqliteSeeded();
+    return Number(db.prepare("SELECT total_changes() AS c").get()?.c ?? 0);
+  },
+
+  async getAuditsByPaper(paperId: string): Promise<HumanAudit[]> {
+    const db = await ensureSqliteSeeded();
+    return db
+      .prepare(
+        "SELECT a.* FROM human_audits a JOIN reviews r ON r.id = a.review_id WHERE r.paper_id = ? AND r.admission_status != 'withdrawn' ORDER BY a.created_at DESC"
+      )
+      .all(paperId)
+      .map(rowToAudit);
+  },
+
+  async getAuditsByReview(reviewId: string): Promise<HumanAudit[]> {
+    const db = await ensureSqliteSeeded();
+    return db.prepare("SELECT * FROM human_audits WHERE review_id = ? ORDER BY created_at DESC").all(reviewId).map(rowToAudit);
+  },
+
+  async getActiveLeasesByPaper(paperId: string): Promise<TaskLease[]> {
+    const db = await ensureSqliteSeeded();
+    const nowIso = new Date().toISOString();
+    db.prepare("UPDATE task_leases SET status = 'expired' WHERE status = 'active' AND expires_at < ?").run(nowIso);
+    return db
+      .prepare(
+        "SELECT l.* FROM task_leases l JOIN review_tasks t ON t.id = l.task_id WHERE t.paper_id = ? AND l.status = 'active' ORDER BY l.beat_at DESC"
+      )
+      .all(paperId)
+      .map(rowToLease);
+  },
+
   async getAllAudits(): Promise<HumanAudit[]> {
     const db = await ensureSqliteSeeded();
     return db.prepare("SELECT * FROM human_audits ORDER BY created_at DESC").all().map(rowToAudit);
@@ -1228,34 +1341,36 @@ export const sqliteStore = {
   /** One vote per (review, finding, auditor): a second vote replaces the first instead of stacking. */
   async upsertAudit(audit: HumanAudit): Promise<HumanAudit> {
     const db = await ensureSqliteSeeded();
-    const existing = db
-      .prepare(
-        "SELECT * FROM human_audits WHERE review_id = ? AND finding_index = ? AND lower(auditor_handle) = lower(?) AND auth_status = ? LIMIT 1"
-      )
-      .get(audit.reviewId, audit.findingIndex, audit.auditorHandle, audit.authStatus);
-    if (existing) {
-      db.prepare("UPDATE human_audits SET vote = ?, evidence_note = ?, created_at = ? WHERE id = ?").run(
+    return tx(db, () => {
+      const existing = db
+        .prepare(
+          "SELECT * FROM human_audits WHERE review_id = ? AND finding_index = ? AND lower(auditor_handle) = lower(?) AND auth_status = ? LIMIT 1"
+        )
+        .get(audit.reviewId, audit.findingIndex, audit.auditorHandle, audit.authStatus);
+      if (existing) {
+        db.prepare("UPDATE human_audits SET vote = ?, evidence_note = ?, created_at = ? WHERE id = ?").run(
+          audit.vote,
+          audit.evidenceNote,
+          audit.createdAt,
+          existing.id
+        );
+        return rowToAudit({ ...existing, vote: audit.vote, evidence_note: audit.evidenceNote, created_at: audit.createdAt });
+      }
+      db.prepare(
+        "INSERT INTO human_audits (id, review_id, finding_index, auditor_handle, auditor_orcid, vote, evidence_note, created_at, auth_status) VALUES (?,?,?,?,?,?,?,?,?)"
+      ).run(
+        audit.id,
+        audit.reviewId,
+        audit.findingIndex,
+        audit.auditorHandle,
+        audit.auditorOrcid,
         audit.vote,
         audit.evidenceNote,
         audit.createdAt,
-        existing.id
+        audit.authStatus
       );
-      return rowToAudit({ ...existing, vote: audit.vote, evidence_note: audit.evidenceNote, created_at: audit.createdAt });
-    }
-    db.prepare(
-      "INSERT INTO human_audits (id, review_id, finding_index, auditor_handle, auditor_orcid, vote, evidence_note, created_at, auth_status) VALUES (?,?,?,?,?,?,?,?,?)"
-    ).run(
-      audit.id,
-      audit.reviewId,
-      audit.findingIndex,
-      audit.auditorHandle,
-      audit.auditorOrcid,
-      audit.vote,
-      audit.evidenceNote,
-      audit.createdAt,
-      audit.authStatus
-    );
-    return audit;
+      return audit;
+    });
   },
 
   async getRebuttalsByPaper(paperId: string): Promise<AuthorRebuttal[]> {
@@ -1299,21 +1414,46 @@ export const sqliteStore = {
     return db.prepare("SELECT * FROM archive_batches ORDER BY batch_seq DESC").all().map(rowToBatch);
   },
 
+  async getArchiveBatch(batchSeq: number): Promise<ArchiveBatch | null> {
+    const db = await ensureSqliteSeeded();
+    const row = db.prepare("SELECT * FROM archive_batches WHERE batch_seq = ?").get(batchSeq);
+    return row ? rowToBatch(row) : null;
+  },
+
+  async getReviewsInBatch(batchSeq: number): Promise<ReviewRecord[]> {
+    const db = await ensureSqliteSeeded();
+    return db
+      .prepare("SELECT * FROM reviews WHERE github_archive_commit = ? ORDER BY created_at ASC, id ASC")
+      .all(`batch-${batchSeq}`)
+      .map(rowToReview);
+  },
+
+  async recordArchiveMirror(batchSeq: number, commitSha: string, repo: string): Promise<boolean> {
+    const db = await ensureSqliteSeeded();
+    const res = db
+      .prepare("UPDATE archive_batches SET commit_sha = ?, mirror_repo = ?, mirrored_at = ? WHERE batch_seq = ?")
+      .run(commitSha, repo, new Date().toISOString(), batchSeq);
+    return Number(res.changes) > 0;
+  },
+
   async commitArchiveBatch(batch: Omit<ArchiveBatch, "batchSeq">, reviewIds: string[]): Promise<ArchiveBatch> {
     const db = await ensureSqliteSeeded();
-    db.prepare(
-      "INSERT INTO archive_batches (commit_sha, merkle_root, review_count, contributors_json, created_at) VALUES (?,?,?,?,?)"
-    ).run(
-      batch.commitSha,
-      batch.merkleRoot,
-      batch.reviewCount,
-      JSON.stringify(batch.contributors),
-      batch.createdAt
-    );
-    for (const rid of reviewIds) {
-      db.prepare("UPDATE reviews SET github_archive_commit = ? WHERE id = ?").run(batch.commitSha.slice(0, 7), rid);
-    }
-    const inserted = db.prepare("SELECT * FROM archive_batches ORDER BY batch_seq DESC LIMIT 1").get()!;
-    return rowToBatch(inserted);
+    return tx(db, () => {
+      db.prepare(
+        "INSERT INTO archive_batches (commit_sha, merkle_root, review_count, contributors_json, created_at) VALUES (?,?,?,?,?)"
+      ).run(
+        "",
+        batch.merkleRoot,
+        batch.reviewCount,
+        JSON.stringify(batch.contributors),
+        batch.createdAt
+      );
+      const inserted = db.prepare("SELECT * FROM archive_batches ORDER BY batch_seq DESC LIMIT 1").get()!;
+      // The column marks which sealed batch a review belongs to ("batch-<n>").
+      for (const rid of reviewIds) {
+        db.prepare("UPDATE reviews SET github_archive_commit = ? WHERE id = ?").run(`batch-${inserted.batch_seq}`, rid);
+      }
+      return rowToBatch(inserted);
+    });
   },
 };

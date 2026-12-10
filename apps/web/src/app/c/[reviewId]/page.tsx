@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getPublicKeyFingerprint, verifyReceiptSignature } from "@/lib/crypto";
+import { getPublicKeyFingerprint, verifyReceiptAgainstServerKeys } from "@/lib/crypto";
 import { getReviewCertificate } from "@/lib/db";
 import { safeDecode } from "@/lib/params";
 import { CheckCircle2, ShieldAlert } from "lucide-react";
@@ -28,8 +28,9 @@ export default async function CertificatePage({
   if (!cert) notFound();
 
   const { review, paper, task, audits } = cert;
-  const valid = verifyReceiptSignature(review.receiptPayload, review.receiptSigEd25519);
-  const fingerprint = getPublicKeyFingerprint();
+  const checked = verifyReceiptAgainstServerKeys(review.receiptPayload, review.receiptSigEd25519);
+  const valid = checked.valid;
+  const fingerprint = checked.keyFingerprint ?? getPublicKeyFingerprint();
 
   return (
     <main className="stack-lg">
@@ -126,7 +127,7 @@ export default async function CertificatePage({
         </div>
 
         <div>
-          <span className="eyebrow">ED25519 SIGNATURE HEX (KEY FINGERPRINT: {fingerprint})</span>
+          <span className="eyebrow">ED25519 SIGNATURE HEX (KEY FINGERPRINT: {fingerprint}{checked.keyStatus === "retired" ? ", retired key" : ""})</span>
           <pre className="code-block">{review.receiptSigEd25519}</pre>
         </div>
 

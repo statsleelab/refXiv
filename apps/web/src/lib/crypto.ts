@@ -46,9 +46,59 @@ export function getPublicKeyJwk(): Record<string, unknown> {
   return pub.export({ format: "jwk" }) as Record<string, unknown>;
 }
 
-export function getPublicKeyFingerprint(): string {
-  const pem = getPublicKeyPem();
+function fingerprintOfPem(pem: string): string {
   return crypto.createHash("sha256").update(pem).digest("hex").slice(0, 16);
+}
+
+export function getPublicKeyFingerprint(): string {
+  return fingerprintOfPem(getPublicKeyPem());
+}
+
+export interface RetiredKey {
+  fingerprint: string;
+  publicKeyPem: string;
+}
+
+let cachedRetired: { at: number; keys: RetiredKey[] } | null = null;
+
+/**
+ * Public keys this deployment signed with before a rotation. Receipts signed with them stay
+ * verifiable. They are read from `<data dir>/retired-keys/*.pem` (written by scripts/rotate-key.mjs)
+ * and from REFXIV_CERT_RETIRED_PUBLIC_KEYS_PEM (one or more PEM blocks).
+ */
+export function getRetiredPublicKeys(): RetiredKey[] {
+  if (cachedRetired && Date.now() - cachedRetired.at < 60_000) return cachedRetired.keys;
+  const pems: string[] = [];
+  const fromEnv = (process.env.REFXIV_CERT_RETIRED_PUBLIC_KEYS_PEM || "").replace(/\\n/g, "\n");
+  pems.push(...(fromEnv.match(/-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/g) ?? []));
+  const dir = path.join(getDataDir(), "retired-keys");
+  if (fs.existsSync(/*turbopackIgnore: true*/ dir)) {
+    for (const name of fs.readdirSync(/*turbopackIgnore: true*/ dir).sort()) {
+      if (name.endsWith(".pem")) pems.push(fs.readFileSync(/*turbopackIgnore: true*/ path.join(dir, name), "utf8"));
+    }
+  }
+  const current = getPublicKeyFingerprint();
+  const seen = new Set<string>([current]);
+  const keys: RetiredKey[] = [];
+  for (const raw of pems) {
+    try {
+      // Re-export so the fingerprint does not depend on how the file happened to be formatted.
+      const pem = crypto.createPublicKey(raw).export({ type: "spki", format: "pem" }).toString();
+      const fingerprint = fingerprintOfPem(pem);
+      if (seen.has(fingerprint)) continue;
+      seen.add(fingerprint);
+      keys.push({ fingerprint, publicKeyPem: pem });
+    } catch {
+      // An unreadable file is skipped; it cannot make a receipt verify.
+    }
+  }
+  cachedRetired = { at: Date.now(), keys };
+  return keys;
+}
+
+export function resetKeyCachesForTests(): void {
+  cachedPrivateKey = null;
+  cachedRetired = null;
 }
 
 export function canonicalizeJson(value: unknown): string {
@@ -83,6 +133,25 @@ export function verifyReceiptSignature(payload: unknown, signatureHex: string, c
   } catch {
     return false;
   }
+}
+
+/**
+ * Checks a receipt against this deployment's current key and then its retired ones, and says
+ * which key signed it.
+ */
+export function verifyReceiptAgainstServerKeys(
+  payload: unknown,
+  signatureHex: string
+): { valid: boolean; keyFingerprint: string | null; keyStatus: "current" | "retired" | null } {
+  if (verifyReceiptSignature(payload, signatureHex)) {
+    return { valid: true, keyFingerprint: getPublicKeyFingerprint(), keyStatus: "current" };
+  }
+  for (const k of getRetiredPublicKeys()) {
+    if (verifyReceiptSignature(payload, signatureHex, k.publicKeyPem)) {
+      return { valid: true, keyFingerprint: k.fingerprint, keyStatus: "retired" };
+    }
+  }
+  return { valid: false, keyFingerprint: null, keyStatus: null };
 }
 
 export function computeMerkleRoot(hashes: string[]): string {

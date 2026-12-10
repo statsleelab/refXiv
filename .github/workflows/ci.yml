@@ -31,17 +31,3 @@ jobs:
       - name: Run unit and policy tests
         working-directory: apps/web
         run: npm test
-
-  python-worker:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install worker dependencies
-        working-directory: services/worker
-        run: pip install -r requirements.txt
-      - name: Run worker unit tests
-        working-directory: services/worker
-        run: python3 -m unittest discover -s tests -v

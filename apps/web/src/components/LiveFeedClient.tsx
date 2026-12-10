@@ -127,8 +127,8 @@ export function LiveFeedClient({ initialData }: { initialData: LiveState }) {
           <p className="secondary" style={{ fontSize: "12.5px", margin: "0 0 6px" }}>
             The operator periodically seals the receipts of counted-eligible reviews under one Merkle root, so a
             later change to any of them is detectable. {data.stats.unbatchedReviewsCount} review
-            {data.stats.unbatchedReviewsCount === 1 ? " is" : "s are"} waiting for the next batch. Review contents are
-            not mirrored to an external archive yet.
+            {data.stats.unbatchedReviewsCount === 1 ? " is" : "s are"} waiting for the next batch. A batch is
+            marked as mirrored only once its files have been pushed to a public git repository.
           </p>
           {data.archiveBatches.length === 0 && <p className="muted">No batch has been sealed yet.</p>}
           {data.archiveBatches.map((b) => (
@@ -144,6 +144,23 @@ export function LiveFeedClient({ initialData }: { initialData: LiveState }) {
               </div>
               <div className="muted" style={{ fontSize: "11.5px", marginTop: "2px" }}>
                 Reviewers: {b.contributors.map((c) => `@${c}`).join(", ")}
+              </div>
+              <div className="muted" style={{ fontSize: "11.5px", marginTop: "2px" }}>
+                {b.commitSha && b.mirrorRepo ? (
+                  <>
+                    Mirrored in{" "}
+                    <a
+                      className="font-mono"
+                      href={`https://github.com/${b.mirrorRepo}/commit/${b.commitSha}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {b.mirrorRepo}@{b.commitSha.slice(0, 7)}
+                    </a>
+                  </>
+                ) : (
+                  "Not mirrored to a public repository yet"
+                )}
               </div>
             </div>
           ))}

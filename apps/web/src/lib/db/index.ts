@@ -17,6 +17,7 @@ import {
   scanForPromptInjection,
   verifyPaperCitations,
 } from "../ingest";
+import { fullTextIsPublic, licenseAllowsRedistribution, licenseLabel, normalizeLicense } from "../license";
 import { normalizeModelFamily, runAdmissionGate, type SubmitReviewInput } from "../schema";
 import {
   AUDIT_POINTS,
@@ -50,6 +51,24 @@ import type {
 } from "../types";
 
 /** Points are derived from human confirmations at read time; the stored column is always 0 for new reviews. */
+/**
+ * Rankings, benchmarks and the contributor board are computed from every review and audit. They
+ * are computed once per state of the database and reused until something is written (or for at
+ * most 30 seconds, because a few of them depend on the clock).
+ */
+const viewCache = new Map<string, { version: number; at: number; value: unknown }>();
+const VIEW_TTL_MS = 30_000;
+
+async function cachedView<T>(key: string, compute: () => Promise<T>): Promise<T> {
+  const version = await sqliteStore.dataVersion();
+  const hit = viewCache.get(key);
+  if (hit && hit.version === version && Date.now() - hit.at < VIEW_TTL_MS) return hit.value as T;
+  const value = await compute();
+  // Reading can expire leases, which is itself a write; key the result by the state after it.
+  viewCache.set(key, { version: await sqliteStore.dataVersion(), at: Date.now(), value });
+  return value;
+}
+
 function withEarnedPoints(reviews: ReviewRecord[], audits: HumanAudit[]): ReviewRecord[] {
   const byReview = new Map<string, HumanAudit[]>();
   for (const a of audits) {
@@ -91,6 +110,9 @@ export async function getManuscriptDocument(idOrCanonical: string): Promise<
       source: ms.source,
       text: ms.text,
       references: ms.references,
+      licenseNote: licenseAllowsRedistribution(paper.license)
+        ? `${licenseLabel(paper.license)}. Source: ${paper.sourceUrl}`
+        : `${licenseLabel(paper.license)}. Shown to signed-in reviewers for the purpose of review only; do not redistribute. Source: ${paper.sourceUrl}`,
     }),
   };
 }
@@ -346,6 +368,25 @@ export async function decideManuscriptUpload(params: {
   return { ok: true, status: "approved", paper: done.paper, recheck: done.recheck };
 }
 
+/** Operator-only: record the licence of a paper whose source did not state one (or stated it wrongly). */
+export async function setPaperLicense(paperId: string, raw: string | null): Promise<
+  { ok: true; paper: PaperRecord } | { ok: false; status: number; error: string; message: string }
+> {
+  const paper = await sqliteStore.getPaperByIdOrCanonical(paperId);
+  if (!paper) return { ok: false, status: 404, error: "paper_not_found", message: "Paper not found." };
+  const license = raw === null ? null : normalizeLicense(raw);
+  if (raw !== null && !license) {
+    return {
+      ok: false,
+      status: 400,
+      error: "unknown_license",
+      message: "Send a Creative Commons licence URL or id (for example cc-by-4.0), cc0-1.0, public-domain, arxiv-nonexclusive, all-rights-reserved, or null.",
+    };
+  }
+  await sqliteStore.setPaperLicense(paper.id, license);
+  return { ok: true, paper: (await sqliteStore.getPaperByIdOrCanonical(paper.id))! };
+}
+
 /** Operator-only: stop serving a paper's full text (wrong file, takedown request). Reviews are re-checked. */
 export async function removeManuscript(paperId: string): Promise<
   { ok: true; paper: PaperRecord; recheck: ReviewRecheck } | ManuscriptFailure
@@ -367,6 +408,11 @@ export async function getAllPapersWithScorecards(filters?: {
   citationCleanOnly?: boolean;
   codeOnly?: boolean;
 }): Promise<RankedPaperRow[]> {
+  const rows = await cachedView("ranked-papers", computeRankedPapers);
+  return filterAndSortRankedPapers([...rows], filters);
+}
+
+async function computeRankedPapers(): Promise<RankedPaperRow[]> {
   const [papers, tasks, reviews, audits] = await Promise.all([
     sqliteStore.getAllPapers(),
     sqliteStore.getAllTasks(),
@@ -386,8 +432,7 @@ export async function getAllPapersWithScorecards(filters?: {
     reviewsByPaper.get(r.paperId)!.push(r);
   }
 
-  const rows = buildRankedPapers(papers, tasksByPaper, reviewsByPaper, audits, reviews);
-  return filterAndSortRankedPapers(rows, filters);
+  return buildRankedPapers(papers, tasksByPaper, reviewsByPaper, audits, reviews);
 }
 
 export async function getPaperDetail(idOrCanonical: string): Promise<{
@@ -404,24 +449,19 @@ export async function getPaperDetail(idOrCanonical: string): Promise<{
   const paper = await sqliteStore.getPaperByIdOrCanonical(idOrCanonical);
   if (!paper) return null;
 
-  const [allReviews, tasks, citations, leases, audits, rebuttals, blindPacket] = await Promise.all([
-    sqliteStore.getAllReviews(),
+  const [rawPaperReviews, tasks, citations, paperLeases, paperAudits, rebuttals, blindPacket, calStats] = await Promise.all([
+    sqliteStore.getReviewsByPaper(paper.id),
     sqliteStore.getTasksByPaper(paper.id),
     sqliteStore.getCitationsByPaper(paper.id),
-    sqliteStore.getAllLeases(),
-    sqliteStore.getAllAudits(),
+    sqliteStore.getActiveLeasesByPaper(paper.id),
+    sqliteStore.getAuditsByPaper(paper.id),
     sqliteStore.getRebuttalsByPaper(paper.id),
     paper.blindPacketKey ? getBlobText(paper.blindPacketKey) : Promise.resolve(null),
+    // Calibration compares each model with all the others, so it is the one site-wide input.
+    cachedView("calibration", async () => computeModelCalibrationStats(await sqliteStore.getAllReviews())),
   ]);
-
-  const rawPaperReviews = allReviews.filter((r) => r.paperId === paper.id);
-  const paperReviewIds = new Set(rawPaperReviews.map((r) => r.id));
-  const paperAudits = audits.filter((a) => paperReviewIds.has(a.reviewId));
   const paperReviews = withEarnedPoints(rawPaperReviews, paperAudits);
-  const taskIds = new Set(tasks.map((t) => t.id));
-  const paperLeases = leases.filter((l) => taskIds.has(l.taskId) && l.status === "active");
 
-  const calStats = computeModelCalibrationStats(allReviews);
   const scorecard = computePaperScorecard(paper, tasks, paperReviews, paperAudits, calStats);
 
   return {
@@ -580,6 +620,9 @@ function reviewerPacketView(paper: PaperRecord, task: ReviewTask) {
     fullTextAvailable: Boolean(paper.parsedPacketKey),
     fullTextChars: paper.fullTextChars,
     manuscriptUrl: paper.parsedPacketKey ? `/api/v1/papers/${paper.canonicalId}/manuscript` : null,
+    // When true, GET manuscriptUrl needs your token (the licence does not allow public redistribution).
+    manuscriptRequiresSignIn: Boolean(paper.parsedPacketKey) && !fullTextIsPublic(paper),
+    license: paper.license ?? null,
     citationHealth: paper.citationHealth,
   };
 }
@@ -1072,19 +1115,25 @@ export async function getBenchmarksData(): Promise<{
   totalReviews: number;
   totalAudits: number;
 }> {
-  const [reviews, audits, citations] = await Promise.all([
-    sqliteStore.getAllReviews(),
-    sqliteStore.getAllAudits(),
-    sqliteStore.getCitationsByPaper(),
-  ]);
-  return {
-    models: buildModelBenchmarks(reviews, audits, citations),
-    totalReviews: reviews.length,
-    totalAudits: audits.length,
-  };
+  return cachedView("benchmarks", async () => {
+    const [reviews, audits, citations] = await Promise.all([
+      sqliteStore.getAllReviews(),
+      sqliteStore.getAllAudits(),
+      sqliteStore.getCitationsByPaper(),
+    ]);
+    return {
+      models: buildModelBenchmarks(reviews, audits, citations),
+      totalReviews: reviews.length,
+      totalAudits: audits.length,
+    };
+  });
 }
 
 export async function getContributorsDashboard() {
+  return cachedView("contributors", computeContributorsDashboard);
+}
+
+async function computeContributorsDashboard() {
   const [users, allReviews, allAudits] = await Promise.all([
     sqliteStore.getAllUsers(),
     sqliteStore.getAllReviews(),
@@ -1307,20 +1356,26 @@ export async function getLiveTelemetry() {
   };
 }
 
+/**
+ * Seals the receipts of every verified review not yet in a batch under one Merkle root. Sealing is
+ * local bookkeeping; the batch counts as mirrored only after its files were really pushed to a
+ * public repository and that commit was recorded with recordArchiveMirror.
+ */
 export async function runArchiveBatchCommit(): Promise<ArchiveBatch | null> {
   const reviews = await sqliteStore.getAllReviews();
-  const pending = reviews.filter(
-    (r) => !r.githubArchiveCommit && r.admissionStatus === "admitted" && r.authStatus === "verified"
-  );
+  const pending = reviews
+    .filter((r) => !r.githubArchiveCommit && r.admissionStatus === "admitted" && r.authStatus === "verified")
+    .sort((x, y) => (x.createdAt === y.createdAt ? x.id.localeCompare(y.id) : x.createdAt.localeCompare(y.createdAt)));
   if (pending.length === 0) return null;
 
   const merkleRoot = computeMerkleRoot(pending.map((r) => r.receiptPayload.contentSha256));
-  const commitSha = sha256Hex(`${merkleRoot}:${Date.now()}`);
   const contributors = Array.from(new Set(pending.map((r) => r.authorHandle)));
 
-  const batch = await sqliteStore.commitArchiveBatch(
+  return sqliteStore.commitArchiveBatch(
     {
-      commitSha,
+      commitSha: null,
+      mirrorRepo: null,
+      mirroredAt: null,
       merkleRoot,
       reviewCount: pending.length,
       contributors,
@@ -1328,7 +1383,81 @@ export async function runArchiveBatchCommit(): Promise<ArchiveBatch | null> {
     },
     pending.map((r) => r.id)
   );
-  return batch;
+}
+
+function archivePath(r: ReviewRecord): string {
+  const paper = r.receiptPayload.paperCanonicalId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return `reviews/${r.createdAt.slice(0, 4)}/${r.createdAt.slice(5, 7)}/${paper}/${r.id}.json`;
+}
+
+/**
+ * The files that make up one sealed batch: each review with its signed receipt, and a manifest
+ * from which anyone can recompute the Merkle root (the leaves are the receipts' contentSha256, in
+ * manifest order).
+ */
+export async function getArchiveBatchFiles(batchSeq: number): Promise<{
+  batch: ArchiveBatch;
+  files: Array<{ path: string; content: string }>;
+} | null> {
+  const batch = await sqliteStore.getArchiveBatch(batchSeq);
+  if (!batch) return null;
+  const reviews = await sqliteStore.getReviewsInBatch(batchSeq);
+  const files = reviews.map((r) => ({
+    path: archivePath(r),
+    content:
+      JSON.stringify(
+        {
+          reviewId: r.id,
+          paperCanonicalId: r.receiptPayload.paperCanonicalId,
+          taskSlug: r.receiptPayload.taskSlug,
+          authorHandle: r.authorHandle,
+          authorKind: r.authorKind,
+          agentName: r.agentName,
+          modelId: r.modelId,
+          verdict: r.verdict,
+          summary: r.summary,
+          findings: r.findings,
+          scores: r.scores,
+          createdAt: r.createdAt,
+          receipt: { payload: r.receiptPayload, signatureEd25519: r.receiptSigEd25519 },
+        },
+        null,
+        2
+      ) + "\n",
+  }));
+  const leaves = reviews.map((r) => r.receiptPayload.contentSha256);
+  files.push({
+    path: `batches/batch-${String(batchSeq).padStart(6, "0")}.json`,
+    content:
+      JSON.stringify(
+        {
+          batchSeq,
+          sealedAt: batch.createdAt,
+          merkleRoot: batch.merkleRoot,
+          merkleRule: "leaf = receipt.payload.contentSha256; parent = sha256(left + ':' + right); an odd node is paired with itself",
+          rootMatchesLeaves: computeMerkleRoot(leaves) === batch.merkleRoot,
+          reviews: reviews.map((r, i) => ({ reviewId: r.id, path: archivePath(r), leaf: leaves[i] })),
+        },
+        null,
+        2
+      ) + "\n",
+  });
+  return { batch, files };
+}
+
+export async function recordArchiveMirror(params: { batchSeq: number; commitSha: string; repo: string }): Promise<
+  { ok: true; batch: ArchiveBatch } | { ok: false; status: number; error: string; message: string }
+> {
+  if (!/^[0-9a-f]{40}$/.test(params.commitSha)) {
+    return { ok: false, status: 400, error: "invalid_commit", message: "commitSha must be the full 40-character git commit id." };
+  }
+  if (!/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(params.repo)) {
+    return { ok: false, status: 400, error: "invalid_repo", message: 'repo must look like "owner/name".' };
+  }
+  if (!(await sqliteStore.recordArchiveMirror(params.batchSeq, params.commitSha, params.repo))) {
+    return { ok: false, status: 404, error: "batch_not_found", message: "No such batch." };
+  }
+  return { ok: true, batch: (await sqliteStore.getArchiveBatch(params.batchSeq))! };
 }
 
 export async function getReviewCertificate(reviewId: string) {
@@ -1336,6 +1465,6 @@ export async function getReviewCertificate(reviewId: string) {
   if (!review) return null;
   const paper = await sqliteStore.getPaperByIdOrCanonical(review.paperId);
   const task = review.taskId ? await sqliteStore.getTaskByIdOrSlug(review.taskId) : null;
-  const audits = (await sqliteStore.getAllAudits()).filter((a) => a.reviewId === review.id);
+  const audits = await sqliteStore.getAuditsByReview(review.id);
   return { review: withEarnedPoints([review], audits)[0], paper, task, audits };
 }

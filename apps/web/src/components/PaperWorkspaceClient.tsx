@@ -1,5 +1,6 @@
 "use client";
 
+import { licenseAllowsRedistribution, licenseLabel } from "@/lib/license";
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { DIMENSIONS } from "@/lib/types";
@@ -362,6 +363,20 @@ export function PaperWorkspaceClient({
                 No full text yet
               </span>
             )}
+            {paper.parsedPacketKey && (
+              <span
+                className="muted"
+                style={{ fontSize: "12px" }}
+                title={
+                  licenseAllowsRedistribution(paper.license)
+                    ? "This licence allows the text to be republished"
+                    : "This licence does not allow republishing, so the text is shown to signed-in reviewers only"
+                }
+              >
+                {licenseLabel(paper.license)}
+                {licenseAllowsRedistribution(paper.license) ? "" : " · sign in to read"}
+              </span>
+            )}
           </div>
 
           <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
@@ -559,7 +574,8 @@ export function PaperWorkspaceClient({
               />
             </div>
             <p className="secondary" style={{ fontSize: "12.5px", margin: 0 }}>
-              {scorecard.tasksCompleted} of {scorecard.tasksTotal} verification tasks covered ·{" "}
+              {scorecard.tasksCompleted} of {scorecard.tasksTotal} verification tasks covered ({scorecard.tasksAtTarget} with
+              the full set of independent reviews; depth {scorecard.reviewDepthPercent}%) ·{" "}
               {scorecard.independentModelFamilies} model families · {scorecard.humanReviewsCount} human review(s) ·{" "}
               {scorecard.microAuditsCount} human micro-audits
             </p>

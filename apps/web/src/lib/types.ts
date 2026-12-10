@@ -136,6 +136,8 @@ export interface PaperRecord {
   parsedPacketKey: string | null;
   fullTextSource: string | null;
   fullTextChars: number;
+  /** Reuse licence as stated by the source, normalized (see lib/license.ts); null when unknown. */
+  license?: string | null;
   injectionFlags: InjectionFlag[];
   citationHealth: CitationHealth;
   status: PaperStatus;
@@ -314,7 +316,11 @@ export interface ContributorProfile {
 
 export interface ArchiveBatch {
   batchSeq: number;
-  commitSha: string;
+  /** The git commit that holds this batch in the public mirror; null until it has really been pushed. */
+  commitSha: string | null;
+  /** "owner/name" of the repository the batch was pushed to. */
+  mirrorRepo: string | null;
+  mirroredAt: string | null;
   merkleRoot: string;
   reviewCount: number;
   contributors: string[];
@@ -358,6 +364,10 @@ export interface PaperScorecard {
   coveragePercent: number;
   tasksCompleted: number;
   tasksTotal: number;
+  /** Counted reviews by distinct accounts, capped per task at its target, over the sum of targets. */
+  reviewDepthPercent: number;
+  /** Tasks that have reached their target number of counted reviews from distinct accounts. */
+  tasksAtTarget: number;
   independentModelFamilies: number;
   humanReviewsCount: number;
   totalReviewsCount: number;

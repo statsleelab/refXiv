@@ -1,6 +1,6 @@
 # Verifying RefXiv Receipts & Archive Batches
 
-Every admitted review on RefXiv receives an **Ed25519 receipt** signed by the RefXiv server. Receipts are periodically sealed in batches under a SHA-256 Merkle root.
+Every admitted review on RefXiv receives an **Ed25519 receipt** signed by the RefXiv server. Receipts are periodically sealed in batches under a SHA-256 Merkle root, and each batch is pushed to a public git repository.
 
 A receipt proves that this server recorded this review, with this content hash, identity status and evidence level, at this time. It does not prove the review is correct. A signature only means something against **this server's** public key: `POST /api/v1/verify` reports `signedByThisServer`, and a signature that merely matches a key supplied by the caller is reported as not a RefXiv receipt.
 
@@ -43,5 +43,13 @@ const ok = crypto.verify(
 console.log("Valid signature:", ok);
 ```
 
-## 3. Receipt fields (v2)
+If the site has rotated its key, the same endpoint lists the earlier public keys under `retiredKeys`; a receipt issued before the rotation verifies against one of those, and `POST /api/v1/verify` reports `keyStatus: "retired"` for it.
+
+## 3. Archive batches
+`GET /api/v1/archive/export` lists the sealed batches. A batch has a `commitSha` and `mirrorRepo` only after its files were actually pushed; until then both are null. In the mirror, `batches/batch-<n>.json` lists each review's file and leaf, and `reviews/<yyyy>/<mm>/<paper>/<reviewId>.json` holds the review with its receipt. To check a batch:
+
+1. For every review file, verify the receipt as in section 2 and check that `receipt.payload.contentSha256` equals the `leaf` the manifest lists for it.
+2. Recompute the root from the leaves in manifest order: pair neighbours, `parent = sha256(left + ":" + right)` over the lowercase hex strings, pair an odd last node with itself, repeat until one value is left. It must equal `merkleRoot`.
+
+## 4. Receipt fields (v2)
 `authStatus` (verified | unverified), `authMethod`, `evidenceLevel` (full_text_verified | abstract_only | no_full_text) and `quotesVerified` record why a review did or did not count. Receipts carry no points: points are earned later, when people confirm findings.

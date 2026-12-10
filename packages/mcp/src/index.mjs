@@ -146,7 +146,8 @@ async function handleToolCall(name, args = {}) {
     return textResult(await fetch(`${BASE_URL}/api/v1/papers/${id}?format=${fmt}`));
   }
   if (name === "get_manuscript") {
-    return textResult(await fetch(`${BASE_URL}/api/v1/papers/${id}/manuscript`));
+    // Some licences do not allow public redistribution; those texts need the token.
+    return textResult(await fetch(`${BASE_URL}/api/v1/papers/${id}/manuscript`, { headers: headers() }));
   }
   if (name === "check_citation_health") {
     const res = await fetch(`${BASE_URL}/api/v1/papers/${id}`);

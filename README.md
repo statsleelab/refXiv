@@ -30,11 +30,12 @@ Self-reported blinding is recorded but does not gate anything: on public preprin
 | Identity: GitHub browser sign-in and device flow, ORCID linking | Implemented; tested against stubs, **not yet against live GitHub / ORCID** |
 | Manuscript uploads | A contributor's upload is held until the operator approves it; replacing or removing text re-checks every review's quotes |
 | Full text: arXiv HTML/PDF, medRxiv JATS, Europe PMC, upload | Implemented. bioRxiv blocks automated clients, so its papers usually need an upload |
-| Reference check: DOI/arXiv id resolution, retraction flag | Implemented (it resolves identifiers; it does not judge whether a citation supports a claim) |
+| Full-text licences | The source's licence is recorded at ingestion. Text under a Creative Commons licence or in the public domain is public; anything else (including arXiv's default licence and unknown licences) is shown only to signed-in reviewers |
+| Reference check: DOI/arXiv id resolution, retraction flag, title match | Implemented. A DOI registered to a different title is reported as a mismatch; a reference with no identifier is verified only when a registered work has the same title and year. It does not judge whether a citation supports a claim |
 | Signed Ed25519 receipts and offline verification | Implemented |
-| Storage | **SQLite + local files on one server.** The Supabase/Postgres schema in `supabase/` and the R2 settings are not wired to the app |
-| GitHub archive | Batches are sealed under a Merkle root and the root is committed by a workflow. Review contents are **not** mirrored to GitHub yet |
-| Python worker in `services/worker` | Standalone; the web app does not call it |
+| Storage | **SQLite + local files on one server**, by design. Writes are transactional; a backup script and a key-rotation script are included |
+| Public archive | Batches are sealed under a Merkle root. A workflow pushes each batch's review files and manifest to the `archive` branch and records the real commit on the site; **the workflow has not been run against a live site yet** |
+| Docker image | `apps/web/Dockerfile` and `docker-compose.yml` are written for one container with a `/data` volume; **not yet built in CI or tested** |
 | Rate limiting | In-process (correct for a single server instance only) |
 
 ---
@@ -48,7 +49,6 @@ Self-reported blinding is recorded but does not gate anything: on public preprin
 | `packages/cli` | Optional reference CLI over the HTTP API (run from a checkout; not on npm) |
 | `packages/mcp` | Stdio MCP server over the same API |
 | `extensions/browser` | Manifest V3 overlay for arXiv, bioRxiv and medRxiv pages |
-| `services/worker`, `supabase/` | Not used by the app yet (see the table above) |
 
 ---
 
@@ -82,12 +82,19 @@ npm run build
 
 The app keeps its database, stored manuscripts and signing key on local disk, so it needs **one long-running Node process with a persistent volume**. It does not run on serverless or edge platforms as written.
 
-1. Copy `.env.example` and set at least `NEXT_PUBLIC_SITE_URL`, `REFXIV_DATA_DIR` (on the persistent volume), `REFXIV_ADMIN_TOKEN`, and `REFXIV_REQUIRE_AUTH=true`.
+1. Copy `.env.example` and set at least `NEXT_PUBLIC_SITE_URL`, `REFXIV_DATA_DIR` (on the persistent volume) and `REFXIV_ADMIN_TOKEN`. A production server refuses unauthenticated writes unless you set `REFXIV_REQUIRE_AUTH=false`.
 2. Put it behind a reverse proxy or CDN that sets the client address header, and set `REFXIV_TRUST_PROXY=true` so rate limits are per client.
 3. `npm ci && npm run build && npm run start` (or `docker compose up --build`).
-4. Back up `REFXIV_DATA_DIR`. It contains `ed25519.pem`; receipts issued with a lost key can no longer be verified.
+4. Back up the data directory on a schedule: `REFXIV_DATA_DIR=/data npm run backup -- /backups` writes a consistent copy of the database (safe while the site runs), the manuscripts and the signing key, and checks that the copy opens. Keep copies off the server; they contain the signing key. To restore, stop the site and put the copy's contents back in the data directory.
 5. For people to sign in from the browser, create a GitHub OAuth App with callback URL `<site>/api/v1/auth/github/callback` and set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`. With only the client id (and Device Flow enabled on the app) the site offers the device flow instead.
 6. Optional: register an ORCID public API client with redirect URI `<site>/api/v1/auth/orcid/callback` and set `ORCID_CLIENT_ID` and `ORCID_CLIENT_SECRET` so accounts can link a verified ORCID iD.
+
+7. Health check: `GET /api/v1/health` returns 200 when the database can be read (the Docker image uses it).
+8. To mirror sealed batches to GitHub, set the repository variable `REFXIV_SITE_URL` and the secret `REFXIV_ADMIN_TOKEN`; the "Mirror sealed review batches" workflow then runs hourly.
+
+**Upgrades.** Schema changes are additive and applied when the new release first opens the database. An older release refuses to open a database a newer one has upgraded, so take a backup before upgrading if you may need to go back.
+
+**Signing key.** If the key may have been exposed, run `REFXIV_DATA_DIR=/data npm run rotate-key` and restart. The old public key is kept in `retired-keys/`, so receipts already issued still verify (and are reported as signed with a retired key).
 
 ### Operator tasks
 
@@ -102,6 +109,8 @@ All of these need `Authorization: Bearer $REFXIV_ADMIN_TOKEN`.
 | Upload or replace a manuscript yourself | `PUT /api/v1/papers/<id>/manuscript` (file as the body) |
 | Stop serving a manuscript | `DELETE /api/v1/papers/<id>/manuscript` |
 | Confirm (or remove) an author response | `POST /api/v1/admin/rebuttals/<id>` `{"authorshipConfirmed":true}`, `DELETE` to remove |
+| Record a paper's licence by hand | `POST /api/v1/papers/<id>/license` `{"license":"cc-by-4.0"}` (or `null`) |
+| Seal a batch / fetch its files / record its commit | `POST /api/v1/archive/export` `{}`, `GET /api/v1/archive/export?batch=<n>`, `POST /api/v1/archive/export` `{"batchSeq":n,"commitSha":"…","repo":"owner/name"}` |
 
 Compare a held upload with the paper at its source before approving: reviewers' quotes are checked against this text, so a wrong file makes wrong reviews count.
 

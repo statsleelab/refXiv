@@ -2303,7 +2303,9 @@ export function buildInitialSeedBundle(): SeedBundle {
   const batches: ArchiveBatch[] = [
     {
       batchSeq: 1,
-      commitSha: "b7a14e2981c4a0b82d1f9045a1e6c22793011a4f",
+      commitSha: null,
+      mirrorRepo: null,
+      mirroredAt: null,
       merkleRoot: computeMerkleRoot(batch1Reviews.map((r) => r.receiptPayload.contentSha256)),
       reviewCount: batch1Reviews.length,
       contributors: Array.from(new Set(batch1Reviews.map((r) => r.authorHandle))),
@@ -2311,7 +2313,9 @@ export function buildInitialSeedBundle(): SeedBundle {
     },
     {
       batchSeq: 2,
-      commitSha: "c92f01a88e134b092c88d77100f421982bb102d1",
+      commitSha: null,
+      mirrorRepo: null,
+      mirroredAt: null,
       merkleRoot: computeMerkleRoot(batch2Reviews.map((r) => r.receiptPayload.contentSha256)),
       reviewCount: batch2Reviews.length,
       contributors: Array.from(new Set(batch2Reviews.map((r) => r.authorHandle))),
@@ -2319,7 +2323,9 @@ export function buildInitialSeedBundle(): SeedBundle {
     },
     {
       batchSeq: 3,
-      commitSha: "e41d90b7712c9a110f8e4421bc9028311a4f7822",
+      commitSha: null,
+      mirrorRepo: null,
+      mirroredAt: null,
       merkleRoot: computeMerkleRoot(batch3Reviews.map((r) => r.receiptPayload.contentSha256)),
       reviewCount: batch3Reviews.length,
       contributors: Array.from(new Set(batch3Reviews.map((r) => r.authorHandle))),

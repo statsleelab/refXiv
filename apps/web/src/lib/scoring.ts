@@ -247,6 +247,25 @@ export function computePaperScorecard(
   const tasksCompleted = tasks.filter((t) => completedTaskIds.has(t.id)).length;
   const coveragePercent = Math.round((tasksCompleted / tasksTotal) * 1000) / 10;
 
+  // Depth: a task asks for several reviews from different accounts; coverage only says one exists.
+  const accountsByTask = new Map<string, Set<string>>();
+  for (const r of counted) {
+    if (!r.taskId) continue;
+    if (!accountsByTask.has(r.taskId)) accountsByTask.set(r.taskId, new Set());
+    accountsByTask.get(r.taskId)!.add(r.authorHandle.toLowerCase());
+  }
+  let depthHave = 0;
+  let depthWant = 0;
+  let tasksAtTarget = 0;
+  for (const t of tasks) {
+    const want = Math.max(t.targetModelsCount, 1);
+    const have = Math.min(accountsByTask.get(t.id)?.size ?? 0, want);
+    depthHave += have;
+    depthWant += want;
+    if (have >= want) tasksAtTarget += 1;
+  }
+  const reviewDepthPercent = depthWant > 0 ? Math.round((depthHave / depthWant) * 1000) / 10 : 0;
+
   const dimensions: DimensionAggregate[] = DIMENSIONS.map((dim) => {
     const eligibleEntries: Array<{
       handle: string;
@@ -413,6 +432,8 @@ export function computePaperScorecard(
     coveragePercent,
     tasksCompleted,
     tasksTotal,
+    reviewDepthPercent,
+    tasksAtTarget,
     independentModelFamilies,
     humanReviewsCount,
     totalReviewsCount: admitted.length,

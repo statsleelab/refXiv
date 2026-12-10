@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { extractReferenceIds, fetchFullText, type ManuscriptText } from "./fulltext";
+import { normalizeLicense } from "./license";
 import type {
   CitationHealth,
   DimensionId,
@@ -274,10 +275,27 @@ interface LiveFetchedWork {
   /** Free-text notes from the source record (arXiv "comments"), searched for a code link. */
   comment: string;
   references: RawReference[];
+  /** Reuse licence as the source states it (a URL or the source's own code); normalized later. */
+  license?: string | null;
+}
+
+/** arXiv states the licence only in its OAI-PMH record, not in the search API. */
+async function fetchArxivLicense(arxivId: string): Promise<string | null> {
+  try {
+    const res = await fetch(
+      `https://oaipmh.arxiv.org/oai?verb=GetRecord&identifier=${encodeURIComponent(`oai:arXiv.org:${arxivId}`)}&metadataPrefix=arXiv`,
+      { headers: UA, signal: AbortSignal.timeout(8000) }
+    );
+    if (!res.ok) return null;
+    return (await res.text()).match(/<license>([^<]+)<\/license>/)?.[1]?.trim() ?? null;
+  } catch {
+    return null;
+  }
 }
 
 async function fetchFromArxiv(arxivId: string): Promise<LiveFetchedWork | null> {
   try {
+    const licensePromise = fetchArxivLicense(arxivId);
     const res = await fetch(`https://export.arxiv.org/api/query?id_list=${encodeURIComponent(arxivId)}`, {
       headers: UA,
       signal: AbortSignal.timeout(10000),
@@ -313,6 +331,7 @@ async function fetchFromArxiv(arxivId: string): Promise<LiveFetchedWork | null> 
       sourceType: "arxiv",
       comment: commentMatch ? decodeXmlEntities(commentMatch[1]) : "",
       references: [],
+      license: await licensePromise,
     };
   } catch {
     return null;
@@ -352,6 +371,7 @@ async function fetchFromBiorxivApi(doi: string, preferred: "biorxiv" | "medrxiv"
         sourceType: server,
         comment: "",
         references: [],
+        license: latest.license ? String(latest.license) : null,
       };
     } catch {
       // try the other server
@@ -404,10 +424,18 @@ async function fetchFromCrossref(doi: string): Promise<LiveFetchedWork | null> {
       sourceType: "doi",
       comment: "",
       references,
+      license: crossrefLicense(msg.license),
     };
   } catch {
     return null;
   }
+}
+
+/** Crossref lists licences per content version; the one for the published version is the one that matters. */
+function crossrefLicense(value: unknown): string | null {
+  const list = Array.isArray(value) ? (value as Array<{ URL?: string; "content-version"?: string }>) : [];
+  const pick = list.find((l) => l["content-version"] === "vor") ?? list.find((l) => l["content-version"] !== "tdm") ?? list[0];
+  return pick?.URL ?? null;
 }
 
 function reconstructOpenAlexAbstract(invIndex: Record<string, number[]> | null | undefined): string {
@@ -448,9 +476,90 @@ async function fetchOpenAlexByDoi(doi: string): Promise<{ abstract?: string; dom
 //   verified         the reference's DOI / arXiv id resolves to a real record
 //   retracted        OpenAlex marks the matched work as retracted
 //   phantom_suspect  a DOI taken from structured metadata does not exist in the DOI system
-//   unchecked        no identifier to resolve (or the lookup failed); left for reviewers
-// It never guesses from a title search: a fuzzy top hit is not evidence that a reference exists,
-// and a miss is not evidence that it is fabricated.
+//   metadata_mismatch  the reference's deposited DOI resolves to a work whose title shares almost
+//                    nothing with the reference text (the DOI or the reference is wrong)
+//   unchecked        nothing could be resolved (or the lookup failed); left for reviewers
+// A reference without an identifier is looked up by its text, and counts as verified only when the
+// record found carries the same title (and year, when both give one). A fuzzy top hit is not
+// evidence that a reference exists, and a miss is never evidence that it is fabricated.
+
+/** Lowercased word tokens with accents and punctuation removed; one- and two-letter words are dropped. */
+export function referenceTokens(text: string): string[] {
+  return text
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f'\u2019]/g, "")
+    .toLowerCase()
+    .replace(/https?:\/\/\S+|10\.\d{4,9}\/\S+/g, " ")
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length > 2);
+}
+
+/**
+ * How much of `title` is present in `text`: 1 when the title's words appear there in order,
+ * otherwise the share of the title's words found anywhere in it.
+ */
+export function titleOverlap(title: string, text: string): number {
+  const t = referenceTokens(title);
+  if (t.length === 0) return 0;
+  const hay = referenceTokens(text);
+  if (` ${hay.join(" ")} `.includes(` ${t.join(" ")} `)) return 1;
+  const set = new Set(hay);
+  return t.filter((w) => set.has(w)).length / t.length;
+}
+
+const TITLE_MATCH_MIN_TOKENS = 4;
+const TITLE_MATCH_THRESHOLD = 0.9;
+const TITLE_MISMATCH_THRESHOLD = 0.25;
+
+/** A record found by searching is the cited work only if its title is in the reference and both state the same year (±1). */
+export function isConfidentTitleMatch(
+  candidate: { title: string; year?: number | null },
+  ref: { rawText: string; title?: string; year?: number }
+): boolean {
+  const tokens = referenceTokens(candidate.title);
+  if (tokens.length < TITLE_MATCH_MIN_TOKENS) return false;
+  const overlap = titleOverlap(candidate.title, ref.title && ref.title.length > 10 ? ref.title : ref.rawText);
+  if (overlap < TITLE_MATCH_THRESHOLD) return false;
+  // A long title can contain a short one; the reference's own title must not be mostly something else.
+  if (ref.title && titleOverlap(ref.title, candidate.title) < 0.6) return false;
+  // Titles repeat (reprints, unrelated works under a famous title), so the year has to agree too.
+  const refYear = ref.year ?? Number(ref.rawText.match(/\b(19|20)\d{2}\b/)?.[0] ?? NaN);
+  if (!candidate.year || !Number.isFinite(refYear)) return false;
+  return Math.abs(candidate.year - refYear) <= 1;
+}
+
+/** True when a DOI's registered title and the reference that cites it have almost no words in common. */
+export function looksLikeDifferentWork(matchedTitle: string, ref: { rawText: string; title?: string }): boolean {
+  const refText = ref.title && ref.title.length > 10 ? `${ref.title} ${ref.rawText}` : ref.rawText;
+  if (referenceTokens(matchedTitle).length < TITLE_MATCH_MIN_TOKENS || referenceTokens(refText).length < 8) return false;
+  return titleOverlap(matchedTitle, refText) < TITLE_MISMATCH_THRESHOLD;
+}
+
+const TITLE_SEARCH_MAX_PER_PAPER = 40;
+
+/** Looks one reference up by its text. Returns a record only when it is confidently the same work. */
+async function crossrefFindByText(ref: RawReference): Promise<{ doi: string; title: string; year: number | null } | null> {
+  const mailto = process.env.OPENALEX_MAILTO || "ops@refxiv.org";
+  const query = (ref.title && ref.title.length > 10 ? `${ref.title} ${ref.author ?? ""} ${ref.year ?? ""}` : ref.rawText).slice(0, 400);
+  try {
+    const res = await fetch(
+      `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(query)}&rows=3&select=DOI,title,issued&mailto=${encodeURIComponent(mailto)}`,
+      { headers: UA, signal: AbortSignal.timeout(7000) }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { message?: { items?: Array<Record<string, unknown>> } };
+    for (const item of data.message?.items ?? []) {
+      const title = Array.isArray(item.title) ? String(item.title[0] ?? "") : "";
+      const parts = (item.issued as { "date-parts"?: number[][] } | undefined)?.["date-parts"];
+      const year = parts?.[0]?.[0] ?? null;
+      const doi = String(item.DOI ?? "");
+      if (doi && title && isConfidentTitleMatch({ title, year }, ref)) return { doi, title, year };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
@@ -559,6 +668,19 @@ export async function verifyPaperCitations(
     existence.set(d, await doiExists(d));
   });
 
+  // References with no identifier: look a bounded number of them up by their text.
+  const byText = new Map<number, { doi: string; title: string; year: number | null }>();
+  if (process.env.REFXIV_CITATION_TITLE_SEARCH !== "off") {
+    const searchable = capped
+      .map((ref, i) => ({ ref, i }))
+      .filter(({ ref }) => !ref.doi && !ref.arxivId && referenceTokens(ref.title || ref.rawText).length >= 6)
+      .slice(0, TITLE_SEARCH_MAX_PER_PAPER);
+    await mapLimit(searchable, 4, async ({ ref, i }) => {
+      const hit = await crossrefFindByText(ref);
+      if (hit) byText.set(i, hit);
+    });
+  }
+
   const citations: PaperCitation[] = capped.map((ref, i) => {
     let status: PaperCitation["status"] = "unchecked";
     let matchedWorkId: string | null = null;
@@ -577,6 +699,10 @@ export async function verifyPaperCitations(
         evidence.matchedTitle = w.title ?? null;
         evidence.is_retracted = retracted;
         if (retracted) evidence.note = "OpenAlex marks the cited work as retracted.";
+        else if (ref.doiReliable && typeof w.title === "string" && looksLikeDifferentWork(w.title, ref)) {
+          status = "metadata_mismatch";
+          evidence.note = `The DOI given for this reference is registered to a different title ("${w.title.slice(0, 160)}"). Either the DOI or the reference text is wrong; check by hand.`;
+        }
       } else {
         const exists = existence.get(doi);
         if (exists === true) {
@@ -603,8 +729,17 @@ export async function verifyPaperCitations(
       } else {
         evidence.note = "arXiv id lookup did not confirm this entry; not checked.";
       }
+    } else if (byText.has(i)) {
+      const hit = byText.get(i)!;
+      status = "verified";
+      matchedUrl = `https://doi.org/${hit.doi}`;
+      evidence.source = "Crossref title match";
+      evidence.matchedTitle = hit.title;
+      evidence.matchedDoi = hit.doi;
+      evidence.note = "No identifier in the reference; a registered work with the same title and year was found.";
     } else {
-      evidence.note = "No DOI or arXiv id in this reference; existence not checked automatically.";
+      evidence.note =
+        "No DOI or arXiv id in this reference, and no registered work with the same title was found automatically. That does not mean it is fabricated (books, reports and preprints are often not registered); check by hand.";
     }
 
     return {
@@ -939,6 +1074,7 @@ export async function ingestLivePreprint(params: {
     parsedPacketKey: manuscript ? `manuscript/${safeKey}.json` : null,
     fullTextSource: manuscript?.source ?? null,
     fullTextChars: manuscript?.text.length ?? 0,
+    license: normalizeLicense(work.license),
     injectionFlags,
     citationHealth: health,
     // Automatic reference findings route reviewers to the paper (priority below) but do not brand

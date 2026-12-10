@@ -5,9 +5,11 @@ import {
   recordAuthorRebuttal,
   removeManuscript,
   rerunCitationAuditForPaper,
+  setPaperLicense,
   saveUploadedManuscript,
 } from "@/lib/db";
-import { fail, json, limited, preflight } from "@/lib/http";
+import { fail, json, limited, preflight, readJsonBody } from "@/lib/http";
+import { fullTextIsPublic, licenseLabel } from "@/lib/license";
 import { decodePathSegments } from "@/lib/params";
 import { RebuttalSchema } from "@/lib/schema";
 import { isCountedReview, whyNotCounted } from "@/lib/scoring";
@@ -18,7 +20,7 @@ export const OPTIONS = preflight;
 
 function parsePaperSlug(slugParts: string[]): {
   paperIdentifier: string;
-  action: "detail" | "citation-audit" | "rebuttals" | "badge" | "manuscript";
+  action: "detail" | "citation-audit" | "rebuttals" | "badge" | "manuscript" | "license";
   formatOverride?: "json" | "md";
 } {
   // A malformed escape cannot name a paper; the empty identifier falls through to "paper_not_found".
@@ -29,6 +31,9 @@ function parsePaperSlug(slugParts: string[]): {
   }
   if (joined.endsWith("/manuscript")) {
     return { paperIdentifier: joined.slice(0, -"/manuscript".length), action: "manuscript" };
+  }
+  if (joined.endsWith("/license")) {
+    return { paperIdentifier: joined.slice(0, -"/license".length), action: "license" };
   }
   if (joined.endsWith("/rebuttals")) {
     return { paperIdentifier: joined.slice(0, -"/rebuttals".length), action: "rebuttals" };
@@ -64,12 +69,22 @@ export async function GET(
         { canonicalId: doc.paper.canonicalId }
       );
     }
+    // Text whose licence does not allow redistribution is shown only to signed-in reviewers.
+    const open = fullTextIsPublic(doc.paper);
+    if (!open && !isAdminRequest(req) && !(await authenticateRequest(req))) {
+      return fail(
+        401,
+        "sign_in_to_read",
+        `This paper's licence (${licenseLabel(doc.paper.license)}) does not allow RefXiv to republish its text, so it is shown only to signed-in reviewers. Send your token (see /join.txt, Step 1), or read the paper at its source.`,
+        { canonicalId: doc.paper.canonicalId, sourceUrl: doc.paper.sourceUrl, license: doc.paper.license ?? null }
+      );
+    }
     return new Response(doc.body, {
       headers: {
         "content-type": "text/plain; charset=utf-8",
         "access-control-allow-origin": "*",
-        "cache-control": "public, max-age=300",
-        "x-robots-tag": "noindex",
+        "cache-control": open ? "public, max-age=300" : "private, no-store",
+        "x-robots-tag": "noindex, noarchive",
       },
     });
   }
@@ -112,7 +127,7 @@ export async function GET(
       `- **Source URL**: ${paper.sourceUrl}`,
       `- **Code Repository**: ${paper.codeUrl || "None"}`,
       `- **Calibrated Quality Score**: ${scorecard.calibratedOverall ?? "Pending"} / 10 (Raw: ${scorecard.rawOverall ?? "Pending"}, Empirical Bayes: ${scorecard.empiricalBayesRankScore ?? "Pending"})`,
-      `- **Verification Coverage**: ${scorecard.coveragePercent}% (${scorecard.tasksCompleted}/${scorecard.tasksTotal} tasks)`,
+      `- **Verification Coverage**: ${scorecard.coveragePercent}% (${scorecard.tasksCompleted}/${scorecard.tasksTotal} tasks have a counted review; ${scorecard.tasksAtTarget} have reached their target number of independent reviews, depth ${scorecard.reviewDepthPercent}%)`,
       `- **Reviews**: ${scorecard.countedReviewsCount} counted of ${scorecard.totalReviewsCount} submitted (counted = verified identity + quotes checked against the full text + a verdict)`,
       `- **Full text on RefXiv**: ${paper.parsedPacketKey ? `yes (${paper.fullTextSource}, ${paper.fullTextChars} chars)` : "no"}`,
       `- **Citation Health**: ${paper.citationHealth.verified}/${paper.citationHealth.total} Verified · ${paper.citationHealth.mismatch} Mismatch · ${paper.citationHealth.retracted} Retracted · ${paper.citationHealth.phantom_suspect} Phantom Suspect`,
@@ -254,6 +269,17 @@ export async function POST(
       return NextResponse.json({ error: "paper_not_found" }, { status: 404 });
     }
     return NextResponse.json({ ok: true, ...res });
+  }
+
+  if (action === "license") {
+    if (!isAdminRequest(req)) return fail(403, "forbidden", "Operator token required.");
+    const body = await readJsonBody(req, 1024);
+    if (!body.ok) return body.response;
+    const raw = (body.value as { license?: unknown })?.license;
+    if (raw !== null && typeof raw !== "string") return fail(400, "invalid_body", 'Send {"license":"cc-by-4.0"} or {"license":null}.');
+    const res = await setPaperLicense(paperIdentifier, raw);
+    if (!res.ok) return fail(res.status, res.error, res.message);
+    return json({ ok: true, canonicalId: res.paper.canonicalId, license: res.paper.license ?? null, publicFullText: fullTextIsPublic(res.paper) });
   }
 
   if (action === "rebuttals") {
