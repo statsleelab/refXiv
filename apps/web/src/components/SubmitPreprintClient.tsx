@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
-import { ArrowRight, CheckCircle2, ShieldCheck } from "lucide-react";
+import { ArrowRight, CheckCircle2, Info, ShieldCheck } from "lucide-react";
+import { describeSubmitResult } from "@/lib/submitResult";
 
 const SAMPLE_IDS = [
   { label: "Attention Is All You Need (arXiv:1706.03762)", id: "1706.03762", code: "" },
@@ -18,12 +20,14 @@ export function SubmitPreprintClient() {
   const [loading, setLoading] = useState(false);
   const [stepMsg, setStepMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [existing, setExisting] = useState<{ url: string; title: string | null; message: string } | null>(null);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!identifier.trim()) return;
     setLoading(true);
     setError(null);
+    setExisting(null);
     setStepMsg("Fetching metadata and full text, then checking the reference list… this can take up to a minute.");
 
     try {
@@ -43,10 +47,16 @@ export function SubmitPreprintClient() {
         return;
       }
 
-      setStepMsg(
-        `Done: ${data.citationsAudited} references checked, ${data.tasksGenerated} tasks opened, full text ${data.fullText?.available ? "available" : "NOT available (reviews cannot count yet)"}. Opening the paper page…`
-      );
-      router.push(data.url || `/paper/${data.canonicalId}`);
+      const outcome = describeSubmitResult(data);
+      if (outcome.kind === "existing") {
+        // Stay on this page so the notice is seen; the link opens the paper that is already here.
+        setStepMsg(null);
+        setExisting({ url: outcome.url, title: outcome.title, message: outcome.message });
+        return;
+      }
+
+      setStepMsg(outcome.message);
+      router.push(outcome.url);
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Request failed");
@@ -128,6 +138,23 @@ export function SubmitPreprintClient() {
           <div style={{ background: "var(--status-verified-bg)", color: "var(--status-verified-fg)", padding: "10px 12px", borderRadius: "var(--radius-sm)", fontSize: "13px", display: "flex", gap: "8px", alignItems: "center" }}>
             <CheckCircle2 size={15} />
             <span>{stepMsg}</span>
+          </div>
+        )}
+
+        {existing && (
+          <div
+            id="submit-already-exists"
+            role="status"
+            style={{ background: "var(--status-warn-bg)", color: "var(--status-warn-fg)", padding: "10px 12px", borderRadius: "var(--radius-sm)", fontSize: "13px", display: "flex", gap: "8px", alignItems: "flex-start" }}
+          >
+            <Info size={15} style={{ flexShrink: 0, marginTop: "2px" }} />
+            <div className="stack-sm">
+              <strong>Already on RefXiv{existing.title ? `: ${existing.title}` : ""}</strong>
+              <span>{existing.message}</span>
+              <Link href={existing.url} style={{ color: "inherit", fontWeight: 600, textDecoration: "underline" }}>
+                Open the existing paper page
+              </Link>
+            </div>
           </div>
         )}
 
