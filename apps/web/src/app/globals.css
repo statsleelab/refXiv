@@ -104,24 +104,33 @@ pre,
   border-bottom: 1px solid var(--border-hairline);
 }
 
+/* The header has three fixed layouts, so nothing wraps wherever room happens to run out:
+   wide (1280px and up): brand | nav | actions on one row;
+   medium: brand and actions on the top row, the nav on its own row below;
+   phone (640px and down): brand, then actions, then a swipeable nav row.
+   The tagline sits under the wordmark at every width, so it never changes the row's width. */
 .header-inner {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas:
+    "brand actions"
+    "nav nav";
   align-items: center;
-  justify-content: space-between;
-  gap: 14px;
+  column-gap: 24px;
+  row-gap: 6px;
   min-height: 64px;
   padding-top: 10px;
-  padding-bottom: 10px;
-  flex-wrap: wrap;
+  padding-bottom: 8px;
 }
 
 .brand-link {
+  grid-area: brand;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
   text-decoration: none;
   color: var(--ink-primary);
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .brand-link:hover {
@@ -132,6 +141,7 @@ pre,
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 30px;
   height: 30px;
   border: 1px solid var(--ink-primary);
@@ -143,25 +153,38 @@ pre,
   border-radius: var(--radius-sm);
 }
 
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
 .brand-wordmark {
   font-family: var(--font-serif), Georgia, serif;
   font-size: 22px;
   font-weight: 600;
   letter-spacing: -0.02em;
+  line-height: 1.05;
 }
 
 .brand-tagline {
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 1.3;
   color: var(--ink-muted);
-  border-left: 1px solid var(--border-hairline);
-  padding-left: 10px;
+  white-space: nowrap;
 }
 
 .main-nav {
+  grid-area: nav;
   display: flex;
   align-items: center;
-  gap: 13px;
-  flex-wrap: wrap;
+  gap: 18px;
+  flex-wrap: nowrap;
+  min-width: 0;
+  /* Never wraps; if a long handle ever squeezes it, it scrolls sideways instead. */
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding: 2px 0;
 }
 
 .nav-link {
@@ -186,12 +209,16 @@ pre,
 }
 
 .header-actions {
+  grid-area: actions;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  min-width: 0;
 }
 
 .lookup-form {
+  flex: 0 1 auto;
   display: flex;
   align-items: center;
   background: var(--bg-surface);
@@ -215,6 +242,7 @@ pre,
   font-family: var(--font-mono), monospace;
   color: var(--ink-primary);
   width: 170px;
+  flex: 1 1 170px;
   min-width: 0;
 }
 
@@ -964,9 +992,16 @@ main,
 }
 
 /* Responsive */
-@media (max-width: 1480px) {
-  .brand-tagline {
-    display: none;
+@media (min-width: 1280px) {
+  .header-inner {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "brand nav actions";
+    column-gap: 28px;
+    padding-bottom: 10px;
+  }
+
+  .main-nav {
+    justify-content: center;
   }
 }
 
@@ -985,10 +1020,6 @@ main,
 
   .metric-cell {
     border-bottom: 1px solid var(--border-hairline);
-  }
-
-  .lookup-input {
-    width: 155px;
   }
 }
 
@@ -1014,17 +1045,18 @@ main,
   }
 
   .header-inner {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "brand"
+      "actions"
+      "nav";
     min-height: 0;
-    gap: 8px;
+    row-gap: 8px;
     padding-top: 8px;
-    padding-bottom: 8px;
+    padding-bottom: 6px;
   }
 
   .main-nav {
-    order: 3;
-    width: 100%;
-    flex-wrap: nowrap;
-    overflow-x: auto;
     gap: 16px;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
@@ -1054,7 +1086,6 @@ main,
   }
 
   .header-actions {
-    width: 100%;
     justify-content: space-between;
   }
 

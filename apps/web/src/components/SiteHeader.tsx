@@ -49,8 +49,10 @@ export function SiteHeader() {
       <div className="container header-inner">
         <Link href="/" className="brand-link" id="brand-home-link">
           <span className="brand-mark">R</span>
-          <span className="brand-wordmark">RefXiv</span>
-          <span className="brand-tagline">Open Distributed Review for Science</span>
+          <span className="brand-text">
+            <span className="brand-wordmark">RefXiv</span>
+            <span className="brand-tagline">Open Distributed Review for Science</span>
+          </span>
         </Link>
 
         <nav className="main-nav" aria-label="Primary navigation">
