@@ -94,9 +94,8 @@ Reported problems:
   30 per page, with an optional `?category=` filter. This is the discovery feed.
 - The API page states no rate limit. In the local test the `api.` host answered; the `www.` hosts
   that serve XML and PDF were the ones that Cloudflare blocked.
-- Bulk full text exists in S3 bucket `s3://biorxiv-src-monthly` (MECA zips with PDF, JATS XML and
-  author figures), updated monthly, **requester pays** ([TDM page](https://www.biorxiv.org/tdm)).
-  It costs money per download, so it is an optional route only (section 4.2).
+- Bulk full text exists in requester-pays S3 buckets, updated monthly. It costs money per
+  download and its terms forbid re-hosting, so it is an optional route only (section 4.3).
 
 **Europe PMC** ([Enabling preprint discovery, evaluation, and analysis with Europe PMC](https://pmc.ncbi.nlm.nih.gov/articles/PMC11426508/))
 
@@ -156,14 +155,70 @@ the version on record and later re-conversion agree.
 | 4 | publisher PDF | page text | Usually blocked like the XML for bioRxiv. |
 | 5 | upload (PDF from the submitter) | page text, or XML if they have it | The expected route for most bioRxiv papers. |
 
-Optional, not proposed by default because it costs money: the requester-pays S3 bucket gives JATS
-XML for all bioRxiv papers once a month. If the project later has a budget, a monthly job could
-fetch only the MECA files for papers RefXiv already lists without structured text.
+A paid alternative for steps 2 to 4 is the requester-pays S3 bulk route (section 4.3). It is not
+proposed by default.
 
 A paper that was later published in a journal may have full text in PMC/Europe PMC under the
 journal DOI. That is a different version of the paper; see Q4.
 
-### 4.3 Other DOIs
+### 4.3 Optional paid route: bioRxiv/medRxiv S3 bulk access
+
+This sits beside the free route (bioRxiv API, Europe PMC, submitter's PDF). It is not proposed by
+default; this section records how it works and what it would cost, so the choice can be made later.
+
+**How it works** (from the [bioRxiv TDM page](https://www.biorxiv.org/tdm) and the
+[medRxiv TDM page](https://www.medrxiv.org/tdm), checked 2026-12-11)
+
+- Buckets: `s3://biorxiv-src-monthly` and `s3://medrxiv-src-monthly`, both in `us-east-1`
+  (US East, N. Virginia). Both are **requester pays**: every request needs `--requester-pays`, and
+  the requester's AWS account is charged for requests and downloads.
+- Layout: `Back_Content/Batch_<nn>/` for the back catalogue loaded in late 2018, and monthly
+  folders such as `July_2019/` under current content.
+- Each paper is a `.meca` file, which is a zip. Its `content/` folder holds the PDF, the full-text
+  JATS XML, and any figures and supplementary files the authors supplied, plus `manifest.xml` and
+  a few packaging files.
+- New content: the full set for a month is deposited monthly, "typically a few days into the new
+  month". So a paper posted on the 1st appears about five weeks later, a paper posted on the 30th
+  about one week later. It cannot serve the daily discovery job; it can only backfill papers that
+  got no structured text the free way.
+- Access needs an AWS account with billing set up (access key and secret key). That account is the
+  project owner's to create; nothing here creates it.
+
+**Terms that limit what RefXiv can do with it.** Both TDM pages say the bulk repository is for text
+and data mining, "is not intended as a source for further redistribution", and that services built
+on the full text must "link back to the text hosted at bioRxiv/medRxiv rather than re-host
+content". RefXiv serves the converted text to reviewers, which is re-hosting. So using the bucket
+for served text needs either papers whose own licence allows redistribution (CC licences, recorded
+in the API's `license` field) or permission from bioRxiv. See Q6.
+
+**Cost** (AWS prices checked 2026-12-11; package size **not** verified)
+
+| Item | Price | Source |
+|---|---|---|
+| GET request | $0.0004 per 1,000 | [S3 pricing](https://aws.amazon.com/s3/pricing/) (S3 Standard, us-east-1) |
+| LIST request | charged at the PUT rate; the page did not show the figure (commonly $0.005 per 1,000, unverified) | S3 pricing |
+| Transfer out to the internet | $0.09 per GB at the first tier (tier limits not confirmed) | [AWS VPC pricing example](https://aws.amazon.com/vpc/pricing/) |
+| First 100 GB out per month | free, summed over all AWS services and regions | [AWS announcement, Nov 2021](https://aws.amazon.com/about-aws/whats-new/2021/11/aws-price-reduction-data-transfers-internet/) |
+| Transfer to a server in `us-east-1` | free (same-region S3 to EC2) | S3 pricing |
+
+The size of a `.meca` package was not checked. Assuming 5 to 20 MB per paper (PDF plus XML plus
+figures; measure on a sample before deciding), with the server outside AWS:
+
+| Papers per day | Data per month (30 days) | Cost per month | Cost per paper |
+|---|---|---|---|
+| 10 | 1.5 to 6 GB | $0 (inside the free 100 GB) | about $0.0005 to $0.002 before the free allowance |
+| 100 | 15 to 60 GB | $0 (inside the free 100 GB) | same |
+| 1,000 | 150 to 600 GB | about $4.50 to $45 | same |
+
+Request charges are negligible next to transfer (one GET per paper is $0.0000004). If the server
+ran in AWS `us-east-1`, transfer would be free and the cost would be requests only.
+
+**Caveat: finding one paper may mean downloading many.** The TDM pages do not say how `.meca`
+files are named. If names do not carry the DOI, finding a given paper means opening the packages of
+the right month to read their manifests, which multiplies the data transferred. A one-time check
+(list one monthly folder, open one package) settles this before any cost estimate is trusted.
+
+### 4.4 Other DOIs
 
 Unchanged: Crossref and OpenAlex metadata; full text only from Europe PMC or an upload.
 
@@ -231,6 +286,10 @@ Scope (which categories, how many papers a day) is configuration, not code (Q2).
   preprint record.
 - **Q5. Europe PMC delay.** Measure how many days after posting funder preprints get full text, to
   set the retry window.
+- **Q6. bioRxiv/medRxiv re-hosting.** The TDM terms say bulk content is not for redistribution.
+  The same question as Q1 applies to any bioRxiv/medRxiv text RefXiv serves, whatever route it
+  came by: serve only CC-licensed text, show non-CC text to signed-in reviewers only (today's
+  rule), or link out. Decide this before paying for the bulk route.
 
 ---
 
@@ -248,3 +307,5 @@ Each can become one issue.
 7. Submit form: optional PDF alongside the identifier, and PDF-only submission with identifier
    lookup.
 8. `npm run discover` daily job and its configuration.
+9. Optional, only if the paid route is chosen: a one-time check of `.meca` naming and size, then a
+   monthly backfill job for papers without structured text.
