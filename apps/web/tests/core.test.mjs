@@ -445,3 +445,42 @@ describe("RefXiv Statistical Scoring, Calibration & Ingestion", () => {
     ]);
   });
 });
+
+describe("RefXiv Submit Form Outcome", () => {
+  let submitMod;
+  before(() => {
+    submitMod = require("../src/lib/submitResult.ts");
+  });
+
+  test("a paper that is already on RefXiv says so instead of reporting a fresh ingest", () => {
+    const outcome = submitMod.describeSubmitResult({
+      ok: true,
+      alreadyExisted: true,
+      canonicalId: "arxiv:1706.03762",
+      url: "/paper/arxiv:1706.03762",
+      paper: { title: "  Attention Is All You Need " },
+      citationsAudited: 40,
+      tasksGenerated: 6,
+      fullText: { available: true },
+    });
+    assert.equal(outcome.kind, "existing");
+    assert.equal(outcome.url, "/paper/arxiv:1706.03762");
+    assert.equal(outcome.title, "Attention Is All You Need");
+    assert.match(outcome.message, /already on RefXiv/);
+    assert.doesNotMatch(outcome.message, /^Done/);
+  });
+
+  test("a newly ingested paper keeps the Done summary", () => {
+    const outcome = submitMod.describeSubmitResult({
+      ok: true,
+      alreadyExisted: false,
+      canonicalId: "arxiv:2601.10001",
+      citationsAudited: 12,
+      tasksGenerated: 3,
+      fullText: { available: false },
+    });
+    assert.equal(outcome.kind, "created");
+    assert.equal(outcome.url, "/paper/arxiv:2601.10001");
+    assert.match(outcome.message, /^Done: 12 references checked, 3 tasks opened, full text NOT available/);
+  });
+});
