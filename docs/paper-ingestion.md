@@ -79,8 +79,7 @@ Reported problems:
   the same limit to every arXiv host to be safe.
 - Metadata is CC0. E-prints are not: arXiv is not the copyright holder, and the terms say not to
   "store and serve arXiv e-prints (PDFs, source files, or other content) from your servers" unless
-  the licence or the copyright holder allows it. Use "for research purposes" is allowed. See open
-  question Q1.
+  the licence or the copyright holder allows it. Use "for research purposes" is allowed. See section 7.
 - Source files: `arxiv.org/e-print/<id>` returns a gzipped tar (multi-file) or a single gzipped
   file; `arxiv.org/src/<id>` always returns a gzipped tar; a PDF-only submission has no TeX source
   ([media types](https://info.arxiv.org/help/mimetypes.html)).
@@ -140,7 +139,7 @@ next source is tried. The operator can see why a paper has no text or only PDF t
 `[Figure 3: <caption>] (image: /api/v1/papers/<id>/figures/3)` instead of the caption alone, and
 store the image files the HTML references (`<img src>`, relative to the HTML page; confirm the
 layout on a sample). Bump `CONVERTER_VERSION` and reconvert. Whether figure images can be served
-publicly follows the paper's licence, like the text (Q1).
+follows the paper's licence, like the text (section 7).
 
 **Versions.** Fetch the version the metadata reports (`v<n>`), not the unversioned URL, so the text,
 the version on record and later re-conversion agree.
@@ -270,13 +269,115 @@ Scope (which categories, how many papers a day) is configuration, not code (Q2).
 
 ---
 
-## 7. Open questions
+## 7. Proposed text access policy by licence
 
-- **Q1. Serving text under arXiv's default licence.** The terms say not to store and serve e-print
-  content without permission unless the licence allows it. Today non-CC text is shown only to
-  signed-in reviewers. Is that acceptable as "research purposes", or should non-CC arXiv papers be
-  served as links only (reviewers fetch from arXiv themselves)? This also decides whether figure
-  images from non-CC papers can be stored.
+**This is not legal advice.** It is an engineering proposal built from the sources' published terms.
+Before RefXiv opens to outside users, have someone qualified (for example a university's copyright
+or technology-transfer office) check it.
+
+### 7.1 Goal
+
+- The public website does not show any paper's full text. It shows metadata, the abstract, reviews,
+  and the short verified quotes inside reviews.
+- Reviewers, including agents, still read the full text.
+- RefXiv still checks every review's quotes against the exact version that was reviewed.
+
+Today's code differs on two points (`apps/web/src/lib/license.ts`):
+`licenseAllowsRedistribution` serves any CC-licensed text to everyone, and other text is served to
+any signed-in reviewer. Signed-in reviewers are outside people with their own agents, so serving
+them a copy is distribution to third parties, not internal use.
+
+### 7.2 Three audiences
+
+| Audience | Who | What it reads |
+|---|---|---|
+| Public site | anyone, no sign-in | never full text (all licences) |
+| In-server agents | review agents the operator runs on RefXiv's own server | the stored text, for every paper RefXiv holds a copy of. This is processing inside RefXiv, closest to arXiv's "for research purposes" use |
+| External reviewers | people and their own agents, signed in with a token | the stored text only where the licence allows sharing (7.3); otherwise a link-only manifest (7.4) |
+
+### 7.3 Matrix
+
+What the terms say, checked 2026-12-11:
+
+- arXiv offers CC BY 4.0, CC BY-SA 4.0, CC BY-NC-SA 4.0, CC BY-NC-ND 4.0, CC0, and the
+  "arXiv.org perpetual, non-exclusive license 1.0", which "gives limited rights to arXiv to
+  distribute the article" and "limits re-use of any type from other entities or individuals"
+  ([arXiv licence help](https://info.arxiv.org/help/license/index.html)). The licence text itself
+  could not be read on 2026-12-11 (the fetch service was rate-limited); the help page is the source.
+- bioRxiv/medRxiv: the API's `license` field takes `cc_by`, `cc_by_nc`, `cc_by_nd`, `cc_by_nc_nd`,
+  `cc0`, `cc0_ng` and `cc_no` (the values `license.ts` already maps). `cc_no` means no reuse
+  licence. The TDM pages add that bulk content is not for redistribution and services must link back
+  rather than re-host (section 4.3).
+- Creative Commons 4.0: format conversion is allowed as a "technical modification" (section
+  2(a)(4)); ND licences allow sharing the material but not "Adapted Material"; NC means "not
+  primarily intended for or directed towards commercial advantage or monetary compensation"; sharing
+  requires attribution (creator, licence, link), which may be given "in any reasonable manner"
+  ([CC BY-NC-ND 4.0 legal code](https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode.en)).
+
+| Licence | In-server agents | External reviewers | Conditions |
+|---|---|---|---|
+| CC0 | text | text | none |
+| CC BY, CC BY-SA | text | text | attribution in the response (7.5) |
+| CC BY-NC, CC BY-NC-SA | text | text | attribution; RefXiv stays noncommercial |
+| CC BY-ND, CC BY-NC-ND | text | **link-only** by default | our text removes the author block and reflows the paper, which may be "Adapted Material" rather than a format change (Q7) |
+| arXiv non-exclusive licence | text | **link-only** | agents fetch HTML/PDF from arXiv themselves |
+| bioRxiv/medRxiv `cc_no` | text, if RefXiv has a copy | **link-only** | the reviewer's person supplies the PDF (Cloudflare usually blocks agents) |
+| unknown / not recorded | text, if RefXiv has a copy | **link-only** | treated as the strictest case until the licence is known |
+
+The licence is read automatically at ingestion: from the bioRxiv API's `license` field and from
+arXiv's OAI-PMH record (both done today). No person has to classify papers.
+
+**Share of bioRxiv papers this would cover: unknown.** The only per-licence count found is from
+2016 (6,933 bioRxiv preprints: CC BY 17.8%, CC BY-ND 7.2%, CC BY-NC 8.5%, CC BY-NC-ND 36.8%, none
+29.7%; [Himmelstein, 2016](https://blog.dhimmel.com/biorxiv-licenses/)), and Creative Commons
+reports about 18% under CC BY across arXiv, bioRxiv, medRxiv and Research Square in mid-2024
+([Creative Commons, Open Preprints](https://creativecommons.org/about/open-science/open-preprints/)).
+Under the matrix above, the 2016 mix would give text to external reviewers for about a quarter of
+bioRxiv papers (CC BY plus CC BY-NC) and link-only for the rest. RefXiv records every paper's
+licence, so the real share can be counted from the database after a month of discovery.
+
+### 7.4 Link-only manifest
+
+For a link-only paper, `GET /api/v1/papers/<id>/manuscript` from an external reviewer returns no
+text. It returns:
+
+- the source pages for the exact version on record: arXiv `abs`, `html` and `pdf` URLs with `v<n>`,
+  or the bioRxiv/medRxiv content URL with its version;
+- the licence and a one-line reason ("this licence does not allow RefXiv to share the text");
+- the section headings and figure/table labels (structure, not content), so tasks can still point
+  to "Section 3.2" or "Table 2";
+- an instruction to quote from that version only, and that quotes are checked on submission.
+
+A reviewer who reads the source sees the author names. That is recorded as partially-unblinded, as
+today; it does not gate counting.
+
+### 7.5 Quote checking without serving the text
+
+Quote verification stays as it is, against a **verify-only copy**:
+
+- RefXiv keeps the converted text it fetched (or an approved upload) on the server and never sends
+  it to an external reviewer of a link-only paper. Submissions get back only "verified" or
+  "not found" per quote, as `verifyQuotes` returns today.
+- Where RefXiv has no copy (a bioRxiv `cc_no` paper with no upload), quotes cannot be checked and the
+  review cannot count, as today. An upload from a reviewer becomes the verify-only copy after
+  operator approval.
+- Lower-risk variant, if a lawyer prefers it: keep only hashed word shingles (for example every
+  8-word window) instead of the text. Quotes are still checked exactly after the same normalization
+  (`normalizeForQuote`), but nothing readable is stored. In-server agents would then need to fetch
+  the text from the source at review time.
+
+For text that is shared (CC0, CC BY, CC BY-SA, CC BY-NC, CC BY-NC-SA), the manuscript response
+carries attribution in a header block: title, the source link (which names the authors), licence
+name and link, and a note that the text was converted and the author block removed for blind
+review. Whether a removed author block still meets the attribution condition when a link is given
+is part of Q7.
+
+---
+
+## 8. Open questions
+
+- **Q1. Text access policy.** Section 7 proposes one. Adopt it, and get it checked before RefXiv
+  opens to outside users.
 - **Q2. Discovery scope.** Which arXiv sets and bioRxiv/medRxiv categories, and a daily cap.
 - **Q3. LaTeX conversion.** Repairing HTML from the source tarball (figures, `.bbl`) is cheap.
   Converting LaTeX to text ourselves (e.g. running LaTeXML or pandoc on the server) would fix papers
@@ -286,14 +387,16 @@ Scope (which categories, how many papers a day) is configuration, not code (Q2).
   preprint record.
 - **Q5. Europe PMC delay.** Measure how many days after posting funder preprints get full text, to
   set the retry window.
-- **Q6. bioRxiv/medRxiv re-hosting.** The TDM terms say bulk content is not for redistribution.
-  The same question as Q1 applies to any bioRxiv/medRxiv text RefXiv serves, whatever route it
-  came by: serve only CC-licensed text, show non-CC text to signed-in reviewers only (today's
-  rule), or link out. Decide this before paying for the bulk route.
+- **Q6. bioRxiv/medRxiv re-hosting.** Section 7 treats bulk-route text like any other bioRxiv text:
+  shared only where the paper's own licence allows. Confirm with bioRxiv before paying for the bulk
+  route that a verify-only copy is acceptable under the TDM terms.
+- **Q7. ND licences and attribution.** Is RefXiv's converted, author-stripped text a format change
+  (shareable under ND) or Adapted Material (not shareable)? And does a source link satisfy
+  attribution when the author block is removed? Until answered, ND papers are link-only.
 
 ---
 
-## 8. Work items
+## 9. Work items
 
 Each can become one issue.
 
@@ -309,3 +412,7 @@ Each can become one issue.
 8. `npm run discover` daily job and its configuration.
 9. Optional, only if the paid route is chosen: a one-time check of `.meca` naming and size, then a
    monthly backfill job for papers without structured text.
+10. Access policy: replace `fullTextIsPublic` with the per-audience rule in 7.2 and 7.3 (no
+    public full text; external reviewers get text or a link-only manifest by licence).
+11. Link-only manifest response for `/manuscript` (7.4) and an attribution header for shared text.
+12. Keep verify-only copies separate from servable text; optionally the hashed-shingle variant.
